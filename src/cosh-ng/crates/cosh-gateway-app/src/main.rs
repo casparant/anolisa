@@ -47,6 +47,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 mod checkpoint;
+mod harness;
 mod path;
 #[cfg(target_os = "linux")]
 mod web;
@@ -96,6 +97,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Save known Agent executables from PATH without starting them.
+    Discover {
+        /// Prefer this discovered harness for clients using automatic selection.
+        #[arg(long)]
+        default: Option<String>,
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
+    },
+    /// List the saved harnesses and their preferred default.
+    List {
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
+    },
+    /// Set the shared harness preference, or use "auto" to clear it.
+    Use {
+        id: String,
+        #[arg(long, value_enum, default_value_t = Output::Human)]
+        output: Output,
+    },
     /// Verify an installed adapter through initialize and session/new.
     Doctor(ProfileArgs),
     /// Run one text prompt read from stdin or an explicit file.
@@ -466,6 +486,8 @@ impl From<ApprovalChoice> for ApprovalDecision {
 
 #[derive(Debug, Error)]
 enum CliError {
+    #[error("harness registry: {0}")]
+    Registry(String),
     #[error("failed to resolve installed ACP profile: {0}")]
     Profile(String),
     #[error("failed to read prompt: {0}")]
@@ -520,7 +542,8 @@ impl CliError {
             | Self::EmptyIntent
             | Self::IntentTooLarge => EXIT_INPUT,
             Self::Profile(_) => EXIT_PROFILE,
-            Self::Runtime(_)
+            Self::Registry(_)
+            | Self::Runtime(_)
             | Self::Daemon(_)
             | Self::Containment(_)
             | Self::StoreInspection(_)
@@ -548,6 +571,7 @@ impl CliError {
             Self::Signal(_) => "signal_handler_failed",
             Self::Permission(_) => "permission_failed",
             Self::Runtime(_) => "runtime_failed",
+            Self::Registry(_) => "registry_failed",
             Self::Daemon(_) => "daemon_failed",
             Self::Containment(_) => "runtime_containment_unverified",
             Self::StoreInspection(_) => "store_inspection_failed",
@@ -616,6 +640,7 @@ impl Reporter {
             }
             "task_cancelled" => print_task_id(fields),
             "store_inspection" => println!("{}", human_json(fields)),
+            "harnesses" => harness::print_registry(fields),
             _ => {}
         }
     }
@@ -644,6 +669,9 @@ fn human_json(fields: &Value) -> String {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let output = match &cli.command {
+        Command::Discover { output, .. }
+        | Command::List { output }
+        | Command::Use { output, .. } => *output,
         Command::Doctor(args) => args.output,
         Command::Run(args) => args.profile.output,
         Command::Serve(args) => args.output,
@@ -654,6 +682,9 @@ fn main() -> ExitCode {
     };
     let reporter = Reporter { output };
     let result = match cli.command {
+        Command::Discover { default, .. } => harness::discover(default, &reporter),
+        Command::List { .. } => harness::list(&reporter),
+        Command::Use { id, .. } => harness::select(id, &reporter),
         Command::Doctor(args) => doctor(args, &reporter),
         Command::Run(args) => run(args, &reporter),
         Command::Serve(args) => serve(args, &reporter),

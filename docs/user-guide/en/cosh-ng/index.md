@@ -194,6 +194,32 @@ unified builds install the bare Gateway binary instead; substitute
 `cosh-gateway doctor`, `cosh-gateway run`, or `cosh-gateway task` and keep the
 remaining arguments unchanged.
 
+### Share a harness preference with desktop clients
+
+In builds that show `discover` in `cosh agent --help`, run the following
+commands in a terminal where your Agent CLIs are on PATH. For a source build,
+replace `cosh agent` with `cosh-gateway`.
+
+```bash
+cosh agent discover --default agy
+cosh agent list
+```
+
+Discovery checks absolute PATH directories for executable files named
+`cosh-core`, `agy`, `codex`, `grok`, `claude-code-acp`, `opencode`, `gemini`
+and `goose`. It does not start agents or check credentials. The command writes
+only the schema version, executable paths and optional preference to
+`~/.copilot-shell/cosh/harnesses.toml`. With an absolute `COSH_HOME`, the
+path is `$COSH_HOME/cosh/harnesses.toml`. Both clients need the same root.
+
+Run `cosh agent discover` again after installing or moving a CLI. This
+replaces the list and retains the preference if still available.
+`cosh agent use codex` selects a registered executable. `cosh agent use auto`
+clears the preference. Add `--output jsonl` to inspect the registry in scripts.
+The preference applies to clients that read the registry, including compatible
+Deck builds. It does not change the interactive Shell runtime, the model
+provider, or the managed Task profile.
+
 ### Start managed Tasks from a source build
 
 On Linux with systemd, contributors and testers can prepare an isolated
