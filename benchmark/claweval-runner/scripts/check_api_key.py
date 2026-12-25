@@ -39,14 +39,17 @@ Exit codes:
     2 - Invalid arguments / config not found
 """
 from __future__ import annotations
-
 import argparse
 import math
-import os
 import sys
 import time
 from pathlib import Path
 from typing import Iterable
+from credential_validation import CredentialError, clean_credential
+from probe_paths import (
+    expand_config_path as _expand_path,
+    validate_config_target as _validate_config_target,
+)
 
 try:
     import yaml
@@ -92,35 +95,18 @@ def _clean_credential_field(role: str, field: str, value: object) -> str:
         raise ValueError(
             f"section '{role}' field '{field}' must be a string, got {type(value).__name__}"
         )
-    return value.strip()
-
-
-def _expand_path(path: str | Path) -> Path:
-    """Validate and expand a config path without stripping valid paths with spaces."""
-    raw = os.fspath(path)
-    if isinstance(raw, bytes):
-        raw = os.fsdecode(raw)
-    if not raw.strip():
-        raise ValueError("--config must not be empty")
-    if "\x00" in raw:
-        raise ValueError("--config must not contain NUL bytes")
     try:
-        return Path(raw).expanduser()
-    except RuntimeError:
-        home_env = os.environ.get("HOME", "").strip()
-        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
-            suffix = raw[2:] if len(raw) > 1 else ""
-            return Path(home_env) / suffix if suffix else Path(home_env)
-        return Path(raw)
+        return clean_credential(f"section '{role}' field '{field}'", value)
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def collect_targets_from_config(path: Path | str) -> list[dict]:
     """Return one entry per role in the yaml that has all required fields."""
     resolved = _expand_path(path)
+    _validate_config_target(resolved, raw=path)
     if not resolved.exists():
         raise FileNotFoundError(resolved)
-    if resolved.is_dir():
-        raise IsADirectoryError(f"config path is a directory: {resolved}")
     with open(resolved, encoding="utf-8") as f:
         data = yaml.safe_load(f)
     if data is None:
@@ -302,14 +288,19 @@ Examples:
     if args.config is not None:
         try:
             explicit_config = _expand_path(args.config)
-        except ValueError as exc:
+            _validate_config_target(explicit_config, raw=args.config)
+        except (ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
     if any(flag is not None for flag in (args.api_key, args.base_url, args.model_id)):
-        api_key = (args.api_key or "").strip()
-        base_url = (args.base_url or "").strip()
-        model_id = (args.model_id or "").strip()
+        try:
+            api_key = clean_credential("--api-key", args.api_key or "")
+            base_url = clean_credential("--base-url", args.base_url or "")
+            model_id = clean_credential("--model-id", args.model_id or "")
+        except CredentialError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
         if not api_key:
             if args.api_key is None:
                 print(

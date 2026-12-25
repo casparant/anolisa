@@ -404,6 +404,14 @@ def _command_from_tool_entry(entry: Any) -> str | None:
     return None
 
 
+def _compose_project(name: str) -> str:
+    """Match the project normalization Harbor applies before Compose."""
+    project = name.lower()
+    if not re.match(r"[a-z0-9]", project):
+        project = "0" + project
+    return re.sub(r"[^a-z0-9_-]", "-", project)
+
+
 def _container_matches_session(container_name: str, session_id: str) -> bool:
     """Match *session_id* against *container_name* on token boundaries."""
     cleaned = container_name.lstrip("/")
@@ -510,8 +518,10 @@ def _has_payload_content(item: Any) -> bool:
     for block in content:
         if not isinstance(block, dict):
             continue
+        # Only visible text can drive a turn. Thinking and tool results
+        # must not hide an explicit failure on the other stream.
         text = block.get("text")
-        if isinstance(text, str) and text.strip():
+        if block.get("type") == "text" and isinstance(text, str) and text.strip():
             return True
         # A named tool call can be a valid turn even without an exec command.
         if block.get("type") in ("toolCall", "function") and _has_tool_name(block):
@@ -1455,6 +1465,10 @@ class OpenClawExternalAgent(BaseAgent):
         if os.path.isfile(solve_path):
             try:
                 content = self._auto_skill_from_solve(solve_path)
+                if "\x00" in content:
+                    # Like manual hints, generated hints become part of argv.
+                    self.logger.warning("%s: ignoring NUL in solution hint %s", _LOG_PREFIX, solve_path)
+                    return ""
                 if content:
                     self.logger.info(
                         "%s: auto-generated skill from %s (%d chars)",
@@ -1928,10 +1942,7 @@ class OpenClawExternalAgent(BaseAgent):
             if session_id:
                 # Harbor passes a normalized project name to Docker Compose.
                 # Prefer that exact project over legacy token matches.
-                project = session_id.lower()
-                if not re.match(r"[a-z0-9]", project):
-                    project = "0" + project
-                project = re.sub(r"[^a-z0-9_-]", "-", project)
+                project = _compose_project(session_id)
                 main = re.compile(rf"{re.escape(project)}(?:-main-|_main_)[0-9]+")
                 exact = [cid for cid, name in rows if main.fullmatch(name.lstrip("/"))]
                 if exact:
@@ -1946,15 +1957,19 @@ class OpenClawExternalAgent(BaseAgent):
             # here so parallel trials do not share image/workdir metadata.
             env_name = getattr(environment, "environment_name", "")
             trial = env_name if isinstance(env_name, str) and "__" in env_name else ""
+            source = trial or self._task_name
+            names = {source.lower(), _compose_project(source)}
+            prefixes = tuple(f"{name}__" for name in names)
             candidates = []
             for candidate_id, cname in rows:
-                project, _, replica = cname.lstrip("/").rpartition("-main-")
-                if "__" not in project or not replica.isdigit():
+                main = re.fullmatch(r"(.+)(?:-main-|_main_)[0-9]+", cname.lstrip("/"))
+                if not main or "__" not in main.group(1):
                     continue
+                project = main.group(1).lower()
                 if trial:
-                    if project.lower() != trial.lower():
+                    if project not in names:
                         continue
-                elif self._task_name and not project.startswith(f"{self._task_name}__"):
+                elif source and not project.startswith(prefixes):
                     continue
                 candidates.append(candidate_id)
             if len(candidates) != 1:
@@ -2079,13 +2094,17 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _result_exit_code(result: Any) -> int:
-        if hasattr(result, "return_code"):
-            return int(result.return_code)
-        if hasattr(result, "exit_code"):
-            return int(getattr(result, "exit_code"))
-        if hasattr(result, "returncode"):
-            return int(getattr(result, "returncode"))
-        return 0
+        for field in ("return_code", "exit_code", "returncode"):
+            value = getattr(result, field, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                try:
+                    return int(value)
+                except ValueError:
+                    continue
+        # Match the adapter's timeout result when no status is available.
+        return -1
 
     # ==================================================================
     # OpenClaw output parsing

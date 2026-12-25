@@ -81,6 +81,7 @@ def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ) -> SimpleNamespace:
         grade_calls.append(
             {
+                "dispatches": dispatches,
                 "audit_data": audit_data,
                 "judge": judge,
                 "media_events": media_events,
@@ -166,6 +167,51 @@ def sample_trace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 # grader_runner.py hardening tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [404, 503, 200])
+def test_grader_sees_page_status_without_changing_the_trace(
+    grader_env, sample_trace, monkeypatch, status
+):
+    module = grader_env.module
+    body = {"status_code": status, "url": "https://example.org/"}
+    raw = json.dumps(body)
+    fetch = SimpleNamespace(
+        tool_name="web_fetch", response_status=200, response_body=raw
+    )
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [fetch], media, end, audit),
+    )
+    rows = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
+    event = {"type": "tool_dispatch", "trace_id": start.trace_id, **vars(fetch)}
+    rows.insert(1, event)
+    sample_trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    (graded,) = grader_env.grade_calls[0]["dispatches"]
+    assert graded.response_status == 200
+    assert graded.response_body == body
+    assert fetch.response_body == raw
+    assert json.loads(sample_trace.read_bytes().splitlines()[1]) == event
+
+
+@pytest.mark.parametrize(
+    ("tool", "body"),
+    [
+        ("web_fetch", {"status_code": 404}),
+        ("web_fetch", "plain text"),
+        ("web_fetch", "[]"),
+        ("web_fetch", '{"status_code": "unknown"}'),
+        ("web_search", '{"status_code": 404}'),
+    ],
+)
+def test_grader_preserves_other_response_bodies(grader_env, tool, body):
+    call = SimpleNamespace(tool_name=tool, response_body=body)
+    assert grader_env.module._grading_dispatch(call) is call
 
 
 @pytest.mark.parametrize("status", ["skipped", "error", "loaded"])
@@ -268,6 +314,52 @@ def test_snapshot_command_error_preserves_grade(
 
     assert not grader_env.judge_inits
     assert not grader_env.grade_calls
+    assert sample_trace.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        None,
+        {"error": "file not found"},
+        {"content": "", "encoding": "base64"},
+        {"content": "unreadable", "encoding": "utf-8"},
+        {"content": "?", "encoding": "base64"},
+        {"content": "UE5H", "encoding": "base64"},
+    ],
+)
+def test_incomplete_sandbox_references_preserve_grade(
+    grader_env: SimpleNamespace, sample_trace: Path, record: dict | None
+) -> None:
+    task = grader_env.task
+    task.sandbox_grader_files = ["gt.png", "verify.py", "gt_2.png"]
+    task.env_snapshot_files = ["/workspace/meme.png"]
+    reference = {
+        "content": (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAA"
+            "C0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ),
+        "encoding": "base64",
+    }
+    snapshot = {
+        "file:/workspace/meme.png": {"error": "file not found"},
+        "file:/workspace/gt.png": reference,
+        "file:/workspace/gt_2.png": reference,
+    }
+    grade = grader_env.module.grade_trace
+    grade(str(sample_trace), "task.yaml", env_snapshot_data=snapshot)
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot
+    saved = sample_trace.read_bytes()
+
+    key = "file:/workspace/gt_2.png"
+    if record is None:
+        del snapshot[key]
+    else:
+        snapshot[key] = record
+    with pytest.raises(ValueError, match="reference image 2"):
+        grade(str(sample_trace), "task.yaml", {"model": "test"}, snapshot)
+    assert not grader_env.judge_inits
+    assert len(grader_env.grade_calls) == 1
     assert sample_trace.read_bytes() == saved
 
 
@@ -835,6 +927,13 @@ def test_email_categories_come_from_the_grader(
     ("content", "expected"),
     [
         ('{"score":1e-2}', 0.01),
+        ('{"score":2,"reasoning":"two of ten"}', None),
+        ('{"score":"20","reasoning":"20 percent"}', None),
+        ('{"score":-0.1,"reasoning":"penalty"}', None),
+        ('{"score":2e0}', None),
+        ('{"score":1.01,"format":{"score":0.5}}', None),
+        ('{"score":"1","reasoning":"all correct"}', 1.0),
+        ('{"score":0.2,"format":{"score":2}}', 0.2),
         ('```json\n{"score":2.5E-1}\n```', 0.25),
         ('{"score":0}', 0.0),
         ('{"score":1e-2,"reasoning":"ok"}', 0.01),
@@ -902,7 +1001,7 @@ def test_judge_preserves_the_selected_score(
             match = re.search(r'"score"\s*:\s*([0-9.]+)', raw)
             assert match
             score = match.group(1)
-        return SimpleNamespace(score=min(1.0, float(score)))
+        return SimpleNamespace(score=max(0.0, min(1.0, float(score))))
 
     def grade(*args: Any, judge: Any, **kwargs: Any) -> Any:
         grader_env.scores.completion = getattr(judge, method)().score
@@ -1018,6 +1117,137 @@ def test_grade_visible_answer_before_blank_rows(
     assert graded[-2]["output_tokens"] == 42
     turns = sum(role == "assistant" for role, _, _ in rows)
     assert graded[-1]["scores"]["efficiency_turns"] == turns
+
+
+@pytest.mark.parametrize("reason", ["aborted", "error", "stop"])
+def test_retry_keeps_interrupted_answer_out_of_grader(
+    grader_env: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    from ce_runner import agent
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    module = grader_env.module
+    rows = [
+        {"role": "user", "content": "Compute the change."},
+        {"role": "assistant", "content": "Reading data", "stopReason": "stop"},
+        {
+            "role": "assistant",
+            "content": "<FINAL_ANSWER>9.99</FINAL_ANSWER>",
+            "stopReason": reason,
+            "usage": {"output": 25},
+        },
+        {
+            "role": "assistant",
+            "content": "<FINAL_ANSWER>0.24</FINAL_ANSWER>",
+            "stopReason": "stop",
+        },
+    ]
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        "".join(json.dumps({"type": "message", "message": row}) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    history = agent._build_conversation_for_user_agent(str(session))
+    expected = [row["content"] for row in rows]
+    if reason != "stop":
+        del expected[2]
+    assert [row["text"] for row in history] == expected
+
+    trace = tmp_path / "trace.jsonl"
+    convert_session_to_trace(
+        str(session), {"task_id": "T001"}, str(trace), preloaded_audit_data={}
+    )
+    events = list(map(json.loads, trace.read_bytes().splitlines()))
+    messages = []
+    for event in events:
+        if event["type"] == "message":
+            msg = event["message"]
+            block = SimpleNamespace(**msg["content"][0])
+            payload = SimpleNamespace(
+                role=msg["role"], text=block.text, content=[block]
+            )
+            messages.append(SimpleNamespace(message=payload))
+    start = SimpleNamespace(**events[0])
+    monkeypatch.setattr(
+        module, "load_trace", lambda path: (start, messages, [], [], {}, {})
+    )
+
+    def grade(history, *args, **kwargs):
+        # OfficeQA reads the first tagged answer across all assistant text.
+        texts = [m.message.text for m in history if m.message.role == "assistant"]
+        assert texts[0] == "Reading data"
+        answer = re.search(r"<FINAL_ANSWER>(.*?)</FINAL_ANSWER>", "\n".join(texts))
+        assert answer and answer[1] == ("9.99" if reason == "stop" else "0.24")
+        grader_env.scores.efficiency_turns = len(texts)
+        return grader_env.scores
+
+    monkeypatch.setattr(
+        module, "get_grader", lambda *a, **k: SimpleNamespace(grade=grade)
+    )
+    for _ in range(2):
+        module.grade_trace(str(trace), "task.yaml")
+        result = list(map(json.loads, trace.read_bytes().splitlines()))
+        assert result[:-2] == events[:-1]
+        assert result[-2]["output_tokens"] == 25
+        assert result[-1]["scores"]["efficiency_turns"] == 3
+
+
+def test_batch_converter_and_grader_share_selected_task(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ce_runner import batch_runner, pipeline
+
+    manifest = tmp_path / "renamed" / "task.yaml"
+    manifest.parent.mkdir()
+    selected = {"task_id": "T001", "task_name": "original"}
+    manifest.write_text(json.dumps(selected), encoding="utf-8")
+    observed = []
+
+    def convert(session, definition, trace, **kwargs):
+        observed.append(batch_runner.load_task_yaml(definition))
+        Path(trace).write_bytes(sample_trace.read_bytes())
+        manifest.write_text(
+            json.dumps(dict(selected, task_name="different")), encoding="utf-8"
+        )
+        return True
+
+    def load(path):
+        observed.append(batch_runner.load_task_yaml(path))
+        return grader_env.task
+
+    def grade(cmd, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", cmd[2:])
+            grader_env.module.main()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline, "phase_convert", convert)
+    monkeypatch.setattr(pipeline, "archive_session_alongside_trace", lambda *a: "")
+    monkeypatch.setattr(pipeline.subprocess, "run", grade)
+    monkeypatch.setattr(grader_env.module.TaskDefinition, "from_yaml", load)
+    lookup = grader_env.module.get_grader
+    directories = []
+
+    def find_grader(*args, **kwargs):
+        directories.append(kwargs["task_dir"])
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(grader_env.module, "get_grader", find_grader)
+    timer = batch_runner._GradeTimer(0, 0)
+    result = timer.run(
+        batch_runner.load_task_yaml, "T001", "session", str(manifest), str(tmp_path), {}
+    )
+    assert result["error"] is None
+    assert observed == [selected, selected]
+    assert directories == [str(manifest.parent)]
+    assert grader_env.task.task_file == str(manifest.resolve())
+    assert batch_runner.load_task_yaml(str(manifest))["task_name"] == "different"
 
 
 def test_grade_trace_skips_llm_judge_when_config_empty(
@@ -1578,6 +1808,49 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
     assert captured_cmd[captured_cmd.index("--judge-model") + 1] == expected_model
     assert captured_cmd[captured_cmd.index("--judge-base-url") + 1] == expected_url
     assert captured_cmd[captured_cmd.index("--judge-api-key") + 1] == expected_key
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_todo_creation_receipts_reach_grader_without_changing_audit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    required: bool,
+) -> None:
+    module = grader_env.module
+    events = module.load_trace(str(sample_trace))[:-1]
+    first = {"task_id": "todo_001", "title": "Prepare laptop"}
+    second = {"task_id": "todo_002", "title": "Book induction"}
+
+    def call(
+        task: Any, status: str = "created", endpoint: str = "/todo/tasks/create"
+    ) -> dict:
+        return {"endpoint": endpoint, "response_body": {"status": status, "task": task}}
+
+    todo = {"calls": [
+        None, {"endpoint": "/todo/tasks/create"}, call(first),
+        call(second, "failed"), call(second, endpoint="/todo/tasks/update"),
+        call(None), call({}), call(second),
+    ]}
+    audits = {"todo": todo}
+    original = json.dumps(audits)
+    monkeypatch.setattr(module, "load_trace", lambda path: (*events, audits))
+    action = SimpleNamespace(service="todo", action_key="created_tasks", required=required)
+    grader_env.task.expected_actions = [action]
+
+    def regrade() -> dict:
+        module.grade_trace(str(sample_trace), "task.yaml")
+        return grader_env.grade_calls[-1]["audit_data"]["todo"]
+
+    assert regrade()["created_tasks"] == [first, second]
+    assert json.dumps(audits) == original
+    action.action_key = "updated_tasks"
+    assert "created_tasks" not in regrade()
+    action.action_key = "created_tasks"
+    todo["created_tasks"] = []
+    assert regrade()["created_tasks"] == []
+    todo["created_tasks"] = [second]
+    assert regrade()["created_tasks"] == [second]
 
 
 @pytest.mark.parametrize("required", [True, False])

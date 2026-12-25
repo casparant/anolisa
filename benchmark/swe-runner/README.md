@@ -273,7 +273,12 @@ Run settings expand home prefixes such as `~/` in `output.output_dir`,
 `token-report` `--profiles-dir`, `--output`) accept quoted home paths so
 profiles, logs, results, and reports use the same expanded paths. Relative paths
 retain their working-directory meaning, HuggingFace dataset IDs stay unchanged,
-and tilde characters inside names stay literal.
+and tilde characters inside names stay literal. Leading `~` expansion in run
+settings, dataset resolution, and disk-space checks requires a non-blank
+available home directory (failing fast before logging or environment checks when
+home is empty or unavailable), rejects blank or NUL-byte paths, keeps `./~/...`
+anchored to the working directory without expanding `~`, and preserves literal
+spaces.
 
 #### Skill
 
@@ -298,6 +303,12 @@ Behavior:
 - `openclaw` merges the skill text into each instance workspace `AGENTS.md`.
 - `cosh` adds a prompt instruction to use that skill.
 - If the file does not exist, runner skips skill injection and continues.
+- Direct prompt/skill loaders and `CoshAdapter` validate `skills_dir`,
+  `prompts_dir`, `cosh_path`, and `instance_id` before starting Docker
+  containers: blank or control-character values (including Unicode `Cc`),
+  non-directory resource roots/ancestors, unavailable `~` home prefixes, and
+  symlinks escaping `skills_dir` or `prompts_dir` are rejected, while `./~/...`
+  stays anchored under the working directory and literal spaces are preserved.
 
 #### Per-case Prompt
 
@@ -464,7 +475,14 @@ Base OpenClaw config resolution order:
 
 1. Adapter-provided config path
 2. `OPENCLAW_CONFIG_PATH`
-3. `~/.openclaw/openclaw.json`
+3. `$OPENCLAW_STATE_DIR/openclaw.json`, `$OPENCLAW_HOME/openclaw.json`, or `~/.openclaw/openclaw.json`
+
+Leading `~` paths and default `~/.openclaw` or home profile-link roots require a
+non-blank available home directory (failing before workspace preparation instead
+of falling back to `/`), reject Unicode control characters, and keep relative
+`./~/...` paths anchored under the current working directory. Host extension and
+Tokenless helper discovery resolves home paths lazily rather than freezing
+`Path.home()` at import time.
 
 If the base config file does not exist, runner writes an empty config object for
 the instance profile and then adds the required sandbox config.
@@ -479,6 +497,12 @@ report after the first model. To avoid attributing other models' results to
 it, the runner rejects missing, blank, non-string or differing model names
 on submitted patches. Split mixed predictions by model and evaluate each
 file separately. Skipped empty patches do not affect this check.
+
+SWE-bench writes `<model>.<run-id>.json` in the evaluation directory, replacing
+`/` in the model name with `__`. Choose a different `--run-id` or `--output` if
+the report would overwrite the predictions or a local dataset. The runner
+reserves `predictions.normalized.json` regardless of case. You can refresh an
+existing report if it is a separate regular file. Report symlinks are refused.
 
 When `--subset` points to a local dataset, a relative or `~/` home-prefixed
 path is expanded and resolved from the directory where you invoke the command,
@@ -495,6 +519,11 @@ Keep the same dataset and split when reusing `--run-id`. If SWE-bench saved
 predictions. Use a fresh ID if the grading source changes or if `run.json`
 is unreadable or contains duplicate fields. Older runs without `run.json`
 still use the per-instance checks.
+
+For a local `.json`, `.jsonl` or `.parquet` file, keep one dataset row per
+instance ID you evaluate. Two rows with the same ID would share one verdict.
+If a selected ID occurs twice, `evaluate` stops before publishing predictions.
+Duplicates outside the selection do not block grading.
 
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
@@ -715,6 +744,14 @@ bindings.
 Both normal and `--dry-run` invocations reject invalid collection options before
 creating output directories, writing logs, or analyzing existing traces.
 
+`analyze-traces` also validates `--output`, `--trace-root`,
+`--openclaw-profiles-dir`, `--run-metadata`, and recorded
+`openclaw_profile_dirs` entries before setting up logs, collecting sessions,
+or exporting CSVs (including in `--dry-run`): paths must be non-empty and free
+of control characters, directory targets and their existing ancestors cannot be
+non-directories, leading `~` paths require an available home directory, and
+relative `./~/...` paths and literal spaces are preserved.
+
 ### Analyze Options
 
 | Option | Default | Description |
@@ -749,6 +786,14 @@ still produces a report and a nonzero exit. Stores without that column
 retain the store-wide check. This check also applies when there are no
 billed turns, so missing turns cannot hide nonzero usage. Multiple billed
 sessions remain an error.
+
+`token-report` validates `--arm` (non-empty and free of control characters),
+`--profiles-dir`, and `--output` (non-empty, free of NUL bytes, and `--output`
+must not point to an existing non-regular file such as a directory) before
+scanning SQLite stores or writing `report.json`. Leading `~` paths require an
+available home directory and are rejected when home is empty or unavailable;
+relative paths such as `./~/...` stay under the current working directory, and
+literal spaces in paths are preserved.
 
 ## Output Layout
 

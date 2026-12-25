@@ -35,10 +35,10 @@ TASK = {
 }
 
 
-def _session(tmp_path: Path, *, rewrite=False, mcporter=False) -> str:
+def _session(tmp_path: Path, *, rewrite=False, command=None) -> str:
     call = {"type": "toolCall", "name": "ce-mock-test__create", "id": "create"}
-    if mcporter:
-        call.update(name="exec", arguments={"command": "mcporter call create"})
+    if command:
+        call.update(name="exec", arguments={"command": command})
     rows = [{"type": "session", "version": 3, "id": "one"}]
 
     def add(key, parent, role, content, **extra):
@@ -67,10 +67,38 @@ def _session(tmp_path: Path, *, rewrite=False, mcporter=False) -> str:
     return str(path)
 
 
+def test_discarded_write_with_separator_in_server_key(tmp_path: Path) -> None:
+    source = Path(_session(tmp_path))
+    source.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "ce-mock-test__", "ce-mock-T086__v2__"
+        ),
+        encoding="utf-8",
+    )
+    audit = {
+        "calendar": {
+            "calls": [{"endpoint": CREATE}],
+            "created_events": [{"id": "1"}],
+        }
+    }
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(b"previous")
+    with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+        converter.convert_session_to_trace(
+            str(source),
+            {**TASK, "task_id": "T086__v2"},
+            str(trace),
+            preloaded_audit_data=audit,
+        )
+    assert trace.read_bytes() == b"previous"
+
+
 @pytest.mark.parametrize("saved", [True, False])
-@pytest.mark.parametrize("mcporter", [True, False])
+@pytest.mark.parametrize(
+    "command", [None, "mcporter call create", "mcporter --config run.json call create"]
+)
 def test_discarded_creation_cannot_credit_a_new_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool, mcporter: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool, command: str | None
 ) -> None:
     audit = {
         "calendar": {
@@ -83,13 +111,49 @@ def test_discarded_creation_cannot_credit_a_new_answer(
     trace.write_bytes(b"previous")
     with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
         converter.convert_session_to_trace(
-            _session(tmp_path, mcporter=mcporter),
+            _session(tmp_path, command=command),
             TASK,
             str(trace),
             mock_port_offset=20,
             preloaded_audit_data=audit if saved else None,
         )
     assert trace.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_discarded_todo_receipt_cannot_credit_active_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool
+) -> None:
+    endpoint = "/todo/tasks/create"
+    task = {
+        **TASK,
+        "services": [{"name": "todo", "reset_endpoint": "http://localhost:9102/todo/reset"}],
+        "tool_endpoints": [{"tool_name": "create", "url": "http://localhost:9102" + endpoint}],
+        "expected_actions": [{"service": "todo", "action_key": "created_tasks"}],
+    }
+    item = {"task_id": "todo_001", "title": "Prepare laptop"}
+    receipt = {"endpoint": endpoint, "response_body": {"status": "created", "task": item}}
+    audit = {"todo": {"calls": [receipt]}}
+    monkeypatch.setattr(converter, "fetch_audit_data", lambda *a, **kw: audit)
+    trace = tmp_path / "trace.jsonl"
+
+    def convert(rewrite: bool) -> None:
+        converter.convert_session_to_trace(
+            _session(tmp_path, rewrite=rewrite),
+            task,
+            str(trace),
+            preloaded_audit_data=audit if saved else None,
+        )
+
+    convert(True)
+    previous = trace.read_bytes()
+    assert json.loads(previous.splitlines()[-2])["audit_data"] == {"calls": [receipt]}
+    with pytest.raises(converter.RequiredAuditError, match="discarded.*branch"):
+        convert(False)
+    assert trace.read_bytes() == previous
+    assert "created_tasks" not in audit["todo"]
+    audit["todo"]["created_tasks"] = []
+    convert(False)
 
 
 @pytest.mark.parametrize("saved", [True, False])
@@ -251,7 +315,8 @@ def _call_entry(block: dict) -> dict:
 def test_shared_endpoint_does_not_hide_a_discarded_action(
     tmp_path: Path, mcporter: bool
 ) -> None:
-    session = Path(_session(tmp_path, mcporter=mcporter))
+    command = "mcporter call create" if mcporter else None
+    session = Path(_session(tmp_path, command=command))
     rows = [json.loads(s) for s in session.read_bytes().splitlines()]
     old = rows[2]["message"]["content"][0]
     old["arguments"] = (
@@ -331,7 +396,7 @@ def test_mcporter_write_requires_matching_active_request(
         ],
         "expected_actions": [{"service": "inventory", "action_key": "orders"}],
     }
-    session = Path(_session(tmp_path, mcporter=True))
+    session = Path(_session(tmp_path, command="mcporter call create"))
     rows = [json.loads(s) for s in session.read_bytes().splitlines()]
     old = rows[2]["message"]["content"][0]
 

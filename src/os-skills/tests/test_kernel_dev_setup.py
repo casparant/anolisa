@@ -27,7 +27,7 @@ KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
 GCC_VERSION_LINE = "gcc (GCC) 12.3.1 20230508 (Anolis 12.3.1-1.alnx4)"
 
 # External commands the script calls besides the ones stubbed below.
-REAL_TOOLS = ("grep", "cut", "head", "readlink")
+REAL_TOOLS = ("grep", "cut", "head", "readlink", "dirname")
 
 UNAME_STUB = """#!/bin/sh
 case "$1" in
@@ -143,6 +143,7 @@ def redirected_script(root: Path) -> Path:
     target = root / "setup-under-test.sh"
     target.write_text(source)
     target.chmod(0o755)
+    shutil.copy(SETUP_SH.with_name("packages.sh"), root)
     return target
 
 

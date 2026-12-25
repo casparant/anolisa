@@ -67,11 +67,12 @@ except ImportError:
 
 
 if __package__:
-    from .audit_actions import audit_for_action
+    from .audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from .mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from .mcp_names import mock_mcp_name, sandbox_mcp_name
     from .session_order import (
         FAILED_STOP_REASONS,
+        INTERRUPTED_STOP_REASONS,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -80,11 +81,12 @@ if __package__:
         normalize_timestamp,
     )
 else:  # Also support running session_trace_converter.py directly.
-    from audit_actions import audit_for_action
+    from audit_actions import TODO_CREATE_RECEIPT, audit_for_action
     from mcp_mock_services import _LOOPBACK_HOSTS, _shift_url
     from mcp_names import mock_mcp_name, sandbox_mcp_name
     from session_order import (
         FAILED_STOP_REASONS,
+        INTERRUPTED_STOP_REASONS,
         _event_sort_key,
         _event_time,
         _session_timestamp,
@@ -416,18 +418,67 @@ def derive_response_status(
                 for item in detail
             ):
                 return 422
-            error = parsed.get("error")
             if (
-                isinstance(error, str)
-                and error.strip()
-                and isinstance(call_name, str)
+                isinstance(call_name, str)
                 and call_name.startswith("ce-sb-")
                 and "__" in call_name
             ):
-                return 500
+                error = parsed.get("error")
+                if isinstance(error, str) and error.strip():
+                    return 500
+                # /exec returns -1 for timeout and -N for a signal. Positive
+                # codes are completed commands, e.g. grep finding no match.
+                if call_name.endswith("__Bash"):
+                    code = parsed.get("exit_code")
+                    if type(code) is int and code < 0:
+                        return 500
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return 500 if is_error else 200
+
+
+def _link_process_polls(calls_by_message: dict[int, list[tuple[str, dict]]]) -> None:
+    """Join background launches to their first terminal poll in call order."""
+    pending: dict[str, dict] = {}
+    for calls in calls_by_message.values():
+        for _, call in calls:
+            details = call.get("process_details")
+            if not details:
+                continue
+            session = details.get("sessionId")
+            if not isinstance(session, str) or not session.strip():
+                continue
+            state = details.get("status")
+            if call["name"] == "exec":
+                if state == "running":
+                    pending[session] = call
+                continue
+
+            request = call["input"]
+            if (
+                not isinstance(request, dict)
+                or request.get("action") != "poll"
+                or request.get("sessionId") != session
+            ):
+                continue
+            launch = pending.get(session)
+            if launch is None:
+                continue
+            if state == "running":
+                # OpenClaw polls return unread output. A diagnostic may
+                # already have been consumed before the final poll.
+                if _mcporter_error(call["result"]):
+                    launch["poll_error"] = True
+            elif state in ("completed", "failed"):
+                launch["terminal_poll"] = call
+                del pending[session]
+
+
+def _mcporter_error(body: str) -> bool:
+    # Diagnostics occupy their own lines. splitlines() also splits Unicode
+    # separators inside valid JSON strings.
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return any(line.lstrip().startswith("Error:") for line in lines)
 
 
 def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
@@ -461,6 +512,35 @@ def _mcporter_arguments(parameters: list[str]) -> dict[str, Any]:
     return {**payload, **named}
 
 
+def _mcporter_call_args(argv: list[str]) -> list[str]:
+    """Match MCPorter's global option extraction before it selects a command."""
+    options = {"--config", "--root", "--log-level", "--oauth-timeout"}
+    remaining = []
+    tokens = iter(argv)
+    for token in tokens:
+        if token == "--":
+            remaining.append(token)
+            remaining.extend(tokens)
+            break
+        flag, inline, value = token.partition("=")
+        if flag not in options:
+            remaining.append(token)
+            continue
+        if not inline:
+            value = next(tokens, "")
+            # Dots and slashes distinguish paths like --team.json from flags.
+            # MCPorter treats registered short flags as options even with =.
+            if (
+                value == "--"
+                or re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]*(?:=.*)?", value)
+                or value.partition("=")[0] in ("-h", "-v", "-V")
+            ):
+                return []
+        if not value.strip():
+            return []
+    return remaining[1:] if remaining[:1] == ["call"] else []
+
+
 def _parse_mcporter_call(
     command: str, task_tools: set[str]
 ) -> tuple[str, dict[str, Any], bool] | None:
@@ -477,21 +557,18 @@ def _parse_mcporter_call(
 
     separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
     command_boundaries = {";", "&&", "||", "|", "&", "("}
-    arguments: list[str] = []
     for index, token in enumerate(tokens[:-1]):
-        if (
-            token.rsplit("/", 1)[-1] == "mcporter"
-            and tokens[index + 1] == "call"
-            and (index == 0 or tokens[index - 1] in command_boundaries)
-        ):
-            for argument in tokens[index + 2:]:
-                if argument in separators:
-                    break
-                arguments.append(argument)
+        if token.rsplit("/", 1)[-1] != "mcporter":
+            continue
+        if index and tokens[index - 1] not in command_boundaries:
+            continue
+        end = index + 1
+        while end < len(tokens) and tokens[end] not in separators:
+            end += 1
+        arguments = _mcporter_call_args(tokens[index + 1 : end])
+        if arguments:
             break
-    if arguments[:1] == ["--config"]:
-        arguments = arguments[2:]
-    if not arguments:
+    else:
         return None
 
     first_arg, *parameters = arguments
@@ -538,7 +615,7 @@ _ACTION_RECEIPTS = {
     "updated_tickets": ("updated", "ticket", "/helpdesk/tickets/update"),
     "updated_jobs": ("updated", "job", "/scheduler/jobs/update"),
     "updated_tasks": ("updated", "task", "/todo/tasks/update"),
-    "created_tasks": ("created", "task", "/todo/tasks/create"),
+    "created_tasks": TODO_CREATE_RECEIPT,
     "shared": ("shared", "record", "/notes/share"),
     "published": ("published", "record", "/rss/publish"),
 }
@@ -577,8 +654,23 @@ def _matches_request(args: dict, request: Any, mcporter: bool) -> bool:
     return True
 
 
+def _dispatch_tool_name(name: str, task_id: str) -> str:
+    """Strip the complete task server key before interpreting the delimiter."""
+    # A readable key may contain '__' or end in '_'. Older sessions also
+    # used the full task ID for long keys. Hashed keys contain no underscores.
+    if task_id:
+        for prefix in (f"ce-mock-{task_id}__", f"ce-sb-{task_id}__"):
+            if name.startswith(prefix):
+                return name[len(prefix) :]
+    return name.split("__", 1)[-1]
+
+
 def _branch_calls(
-    records: list[dict], active: list[dict], tools: set[str], urls: dict
+    records: list[dict],
+    active: list[dict],
+    tools: set[str],
+    urls: dict,
+    task_id: str,
 ) -> dict:
     """Index the original call entries, including ancestors of shortened results."""
     active_ids = {event.get("id") for event in active}
@@ -606,7 +698,7 @@ def _branch_calls(
                     continue
                 name, args, _ = parsed
             else:
-                name = name.split("__", 1)[-1]
+                name = _dispatch_tool_name(name, task_id)
             if name in tools and isinstance(urls.get(name), str):
                 path = urlsplit(urls[name])[:3]
                 calls[path].append((event.get("id") in active_ids, args, mcporter))
@@ -847,7 +939,9 @@ def convert_session_to_trace(
 
     branch_calls = {}
     if len(records) != len(session_events) and _required_audit_services(task):
-        branch_calls = _branch_calls(records, session_events, task_tools, endpoint_urls)
+        branch_calls = _branch_calls(
+            records, session_events, task_tools, endpoint_urls, server_task_id
+        )
     del records
 
     # --- mcporter extraction helper ---
@@ -866,15 +960,36 @@ def convert_session_to_trace(
 
         result_body = tc_info.get("result", "")
         status = tc_info["response_status"]
-        if status == 200 and standalone and tc_info.get("exec_failed"):
-            status = 500
-        # mcporter emits diagnostics on their own lines. JSON result fields
-        # can contain the same text without indicating a failed call.
-        # splitlines() also splits Unicode separators inside valid JSON strings.
-        if status == 200:
-            lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-            if any(line.lstrip().startswith("Error:") for line in lines):
+        if status == 200 and standalone:
+            details = tc_info.get("process_details", {})
+            if details.get("status") == "running":
+                # Only substitute poll evidence in the virtual dispatch.
+                poll = tc_info.get("terminal_poll", {})
+                details = poll.get("process_details", {})
+                result_body = poll.get("result", result_body)
+                status = poll.get("response_status", 500)
+                if (
+                    type(details.get("exitCode")) is not int
+                    or details.get("exitSignal")
+                    or tc_info.get("poll_error")
+                ):
+                    status = 500
+                # The poll displays only unread output plus an exit notice.
+                # The aggregate still has the tool's original JSON body.
+                output = details.get("aggregated")
+                if isinstance(output, str) and output.strip():
+                    if status == 200:
+                        status = (
+                            500
+                            if _mcporter_error(result_body)
+                            else derive_response_status(output, False)
+                        )
+                    result_body = output
+            code = details.get("exitCode")
+            if details.get("status") == "failed" or (type(code) is int and code != 0):
                 status = 500
+        if status == 200 and _mcporter_error(result_body):
+            status = 500
 
         return {
             "type": "tool_dispatch",
@@ -891,11 +1006,7 @@ def convert_session_to_trace(
 
     def _make_tool_dispatch(tool_id: str, tc_info: dict):
         """Build a tool_dispatch event from tool_call_map entry."""
-        raw_name = tc_info["name"]
-        if "__" in raw_name:
-            tool_name = raw_name.split("__", 1)[1]
-        else:
-            tool_name = raw_name
+        tool_name = _dispatch_tool_name(tc_info["name"], server_task_id)
 
         endpoint_url = endpoint_urls.get(tool_name, "") if tool_name in task_tools else ""
 
@@ -1042,6 +1153,9 @@ def convert_session_to_trace(
 
             # A blank stop cannot complete an earlier failed or pending turn.
             reason = msg.get("stopReason")
+            if reason in INTERRUPTED_STOP_REASONS:
+                # Keep failed generations for inspection, including usage.
+                body_events[-1]["openclaw_stop_reason"] = reason
             meaningful = (
                 reason in FAILED_STOP_REASONS
                 or reason == "toolUse"
@@ -1085,12 +1199,8 @@ def convert_session_to_trace(
             if tc_info is not None:
                 tc_info["result"] = result_text
                 details = msg.get("details")
-                if call_name == "exec" and isinstance(details, dict):
-                    # OpenClaw can report a nonzero exit as completed without isError.
-                    code = details.get("exitCode")
-                    tc_info["exec_failed"] = details.get("status") == "failed" or (
-                        type(code) is int and code != 0
-                    )
+                if call_name in ("exec", "process") and isinstance(details, dict):
+                    tc_info["process_details"] = details
                 # A single block is the joined body. For multiple blocks a
                 # validation error can be in one block or span several.
                 if mock_error is not None:
@@ -1128,6 +1238,7 @@ def convert_session_to_trace(
     # Match the native loop's tool-use order before the stable time sort.
     # Otherwise a late success can look like recovery from a later failure.
     if calls_by_message:
+        _link_process_polls(calls_by_message)
         messages, body_events = body_events, []
         for index, message in enumerate(messages):
             body_events.append(message)

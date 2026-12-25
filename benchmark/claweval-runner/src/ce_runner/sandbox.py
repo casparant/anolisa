@@ -32,6 +32,8 @@ import httpx
 
 from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log, validate_task_id
+from .sandbox_helpers import resolve_sandbox_image
+from .snapshot_images import sandbox_reference_paths
 
 if TYPE_CHECKING:
     from claw_eval.models.task import TaskDefinition
@@ -163,7 +165,7 @@ def _read_snapshot_file(client: httpx.Client, sandbox_url: str, path: str) -> di
 def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
     """Collect environment data from sandbox container after agent loop.
 
-    Runs env_snapshot_commands and reads env_snapshot_files declared in task.yaml.
+    Runs env_snapshot_commands and reads declared outputs and grader PNGs.
     """
     task_data = task_data if isinstance(task_data, dict) else {}
     timeout = _resolve_snapshot_timeout(task_data)
@@ -253,6 +255,13 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                     trial_error_message(exc)
                 )
                 log(f"  [WARNING] env_snapshot file failed: {pattern}: {exc}")
+
+        # These files arrive after the agent exits. A declared output or
+        # glob may already have captured a reference under the same key.
+        for path in sandbox_reference_paths(task_data.get("sandbox_grader_files")):
+            key = f"file:{path}"
+            if key not in snapshot:
+                snapshot[key] = _read_snapshot_file(client, sandbox_url, path)
     finally:
         client.close()
 
@@ -460,7 +469,7 @@ def inject_sandbox_files(
 
 
 def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
-                         model_config: dict, sandbox_image: str = None,
+                         model_config: dict, sandbox_image: str | None = None,
                          timeout: int = DEFAULT_AGENT_TIMEOUT_S,
                          gateway_port: int = 0,
                          ua_config: dict = None,
@@ -468,6 +477,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          skip_cleanup_dirs: bool = False,
                          *, on_unarchived_session: Callable[[str], None] | None = None) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
+    resolved_image = resolve_sandbox_image(sandbox_image)
     from .infra import (_resolve_config_path, cleanup_mock_services,
                         configure_tools, kill_mcp_bridges, reset_services,
                         restart_gateway, start_mock_services)
@@ -483,7 +493,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
     try:
         # --- Start Docker container ---
         sandbox_cfg = SandboxConfig(
-            image=sandbox_image or "claw-eval-agent:latest",
+            image=resolved_image,
         )
         runner = SandboxRunner(sandbox_cfg)
 
@@ -635,13 +645,20 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         return {"task_id": task_id, "error": trial_error_message(e)}
 
 
-def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
-                               trace_dir: str, judge_config: dict,
-                               env_snapshot_path: str = None,
-                               session_id: str = "",
-                               mock_port_offset: int = 0,
-                               audit_data_path: str = None,
-                               dialogue: DialogueProgress | None = None) -> dict:
+def convert_and_grade_sandbox(
+    task_id: str,
+    session_file: str,
+    task_yaml: str,
+    trace_dir: str,
+    judge_config: dict,
+    env_snapshot_path: str = None,
+    session_id: str = "",
+    mock_port_offset: int = 0,
+    audit_data_path: str = None,
+    dialogue: DialogueProgress | None = None,
+    *,
+    task_snapshot: str | None = None,
+) -> dict:
     """Convert openclaw session trace and grade for a sandbox task.
 
     *audit_data_path* (optional) points to a pre-saved audit JSON file.
@@ -669,7 +686,7 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
                 capture_id = path.parent.name
         if not phase_convert(
             session_file,
-            task_yaml,
+            task_snapshot or task_yaml,
             trace_file,
             mock_port_offset=mock_port_offset,
             audit_data_path=audit_data_path,
@@ -689,8 +706,13 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
         if result["session_archive_file"]:
             cleanup_session(session_file, session_id)
 
-        scores = phase_grade(trace_file, task_yaml, judge_config,
-                             env_snapshot_path=env_snapshot_path)
+        scores = phase_grade(
+            trace_file,
+            task_yaml,
+            judge_config,
+            env_snapshot_path=env_snapshot_path,
+            task_snapshot=task_snapshot,
+        )
         result.update(scores)
         result["trace_file"] = trace_file
     except Exception as e:

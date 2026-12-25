@@ -35,6 +35,7 @@ from swe_runner.agents.openclaw.profile import OpenClawCaseProfileManager
 from swe_runner.agents.openclaw.sandbox import (
     OpenClawSandboxManager,
     OpenClawSandboxSpec,
+    _configure_arm_plugins,
     validate_staged_openclaw_profile,
 )
 from swe_runner.common.commands import CommandResult
@@ -87,13 +88,14 @@ def test_resolve_openclaw_config_path_ignores_whitespace_env_var(
     assert resolved == home / ".openclaw" / "openclaw.json"
 
 
-def test_resolve_openclaw_config_path_strips_surrounding_env_whitespace(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_resolve_openclaw_config_path_preserves_surrounding_env_spaces(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = tmp_path / "custom.json"
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", f"  {cfg}  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", " config.json ")
 
-    assert resolve_openclaw_config_path() == cfg
+    resolved = resolve_openclaw_config_path()
+    assert resolved == Path(" config.json ")
+    assert resolved != Path("config.json")
 
 
 def test_resolve_openclaw_config_path_from_env_handles_blank_tilde_and_nul(
@@ -107,7 +109,7 @@ def test_resolve_openclaw_config_path_from_env_handles_blank_tilde_and_nul(
     assert resolve_openclaw_config_path_from_env() is None
     monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "  \t\n  ")
     assert resolve_openclaw_config_path_from_env() is None
-    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "  ~/env-openclaw.json  ")
+    monkeypatch.setenv("OPENCLAW_CONFIG_PATH", "~/env-openclaw.json")
     assert resolve_openclaw_config_path_from_env() == home / "env-openclaw.json"
     real_getenv = openclaw_config.os.getenv
     monkeypatch.setattr(
@@ -307,3 +309,23 @@ def test_sandbox_configure_preserves_valid_null_slots_and_json5_comments(tmp_pat
     assert written["agents"]["defaults"]["params"] == {"temperature": 0.0, "top_p": 1, "seed": 0}
     assert written["plugins"]["slots"] is None
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    ("tokenless", "headroom", "expected_slots"),
+    [
+        (False, False, None),
+        (True, False, None),
+        (False, True, {"contextEngine": "headroom"}),
+    ],
+)
+def test_configure_arm_plugins_treats_null_slots_as_an_empty_slot_map(
+    tokenless: bool, headroom: bool, expected_slots: dict[str, str] | None
+) -> None:
+    config: dict[str, object] = {"agents": {"list": []}, "plugins": {"slots": None}}
+
+    _configure_arm_plugins(config, tokenless=tokenless, headroom=headroom)
+
+    plugins = config["plugins"]
+    assert isinstance(plugins, dict)
+    assert plugins["slots"] == expected_slots

@@ -77,10 +77,15 @@ and retains the agent directory and any directory links needed to reach an
 unarchived session transcript.
 It also runs the script against the active OpenClaw config path before each
 task; if the script fails for another reason, the log shows a warning and the
-task continues without the ClawEval defaults. When `OPENCLAW_CONFIG` is set,
-both `ce-runner run` (including multimodal gateway requests) and
-`ce-runner batch` expand `~`, trim whitespace, read the file as UTF-8, and fall
-back to `~/.openclaw/openclaw.json` when the variable is blank.
+task continues without the ClawEval defaults. When resolving runtime OpenClaw
+config or state directories in `ce_runner.infra` and `ce_runner.skill_generator`,
+explicit blank paths, Unicode control characters, directory or non-directory-ancestor
+targets, and `~` / default-home fallback under a blank or unavailable home
+directory are rejected before gateway probes or writes, while literal spaces and
+`./~/...` paths (anchored to the current directory) are preserved. When
+`OPENCLAW_CONFIG` is set, both `ce-runner run` (including multimodal gateway
+requests) and `ce-runner batch` expand `~`, trim whitespace, read the file as
+UTF-8, and fall back to `~/.openclaw/openclaw.json` when the variable is blank.
 
 `scripts/check_openclaw_env.py --fix` also keeps these three files unchanged if
 it would have to rewrite such a config. It still cleans up leftover processes,
@@ -88,9 +93,12 @@ containers and directories, then exits with 2. Without `--fix`, the script only
 reads the config and accepts such a file.
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
-or whitespace-only `--config` / `-c` value with exit status 2 instead of falling
-back to `$OPENCLAW_CONFIG` or `~/.openclaw/openclaw.json`. Omit `--config` to
-use the environment variable or default path.
+or whitespace-only `--config` / `-c` value, NUL bytes in `--config`, a
+directory `--config` in full setup, and `~/...` or default config resolution
+when the home directory is blank or unavailable (exit status 2 before setup or
+cleanup). Omit `--config` to use `$OPENCLAW_CONFIG` (preserving literal spaces)
+or `~/.openclaw/openclaw.json`; literal `./~/...` paths stay anchored to the
+current directory instead of expanding into `$HOME`.
 
 ### Running a unit test without a gateway
 
@@ -280,7 +288,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--parallel N` | 4 | Number of parallel agent workers |
 | `--trials N` | 1 | Trials per task (for pass@k) |
 | `--timeout N` | 600 | Agent timeout in seconds |
-| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox |
+| `--sandbox-image` | `claw-eval-agent:latest` | Docker image for sandbox (when supplied, must be non-blank with no whitespace, control characters, or leading `-`; validated before `--dry-run`, config writes, or container startup) |
 | `--tasks-file` | — | UTF-8 file (optional BOM) with exact task directory names (one per line; path is trimmed, `~`-expanded, and must be a file) |
 | `--tasks-string` | — | Comma-separated exact single-segment task directory names under `--tasks-dir` (mutually exclusive with `--tasks-file`) |
 | `--filter` | — | Case-insensitive substring match on task directory name; parent paths are ignored |
@@ -373,6 +381,12 @@ For `env_snapshot_files`, a failed request or unreadable response from
 An empty match list or a completed read reporting a missing file still
 goes to the task grader.
 
+M089, M092, M095 and M098 also need the PNGs listed in
+`sandbox_grader_files`. The runner captures them after the agent finishes.
+If a reference is missing, grading stops and preserves any previous score.
+Retry the trial if the old snapshot lacks these images. Missing agent
+outputs still go to the task grader.
+
 For webpage tasks using `take_recording.py`, only the numbered frames
 reported by the recorder go to the visual judge. Preview images stay in
 the saved snapshot. A failed recording supplies no frames. If a successful
@@ -407,6 +421,14 @@ the parsed definitions selected at batch start. If a task ID or prompt
 changed, restore the original `task.yaml` and resume from the checkpoint
 to keep completed grades. Comments and YAML formatting may change.
 
+Each grading worker checks the selected task definition again when it
+takes a queued trial. If the parsed `task.yaml` changed while waiting,
+the runner keeps the saved session and records a trial error. Restore
+the original file and use `--resume-from DIR --retry-failed` to retry it.
+Conversion and grading read the same temporary copy of the verified
+definition. Edits between those steps cannot change the trial's rubric.
+Grader lookup and relative file paths still use the original directory.
+
 Before reusing a trial, the runner compares the parsed `task.yaml` and the
 selected `grader.py` with their SHA-256 digests in `batch_checkpoint.json`.
 Moving the task or editing YAML comments is fine. A change to any byte of
@@ -421,10 +443,25 @@ does. To reuse a trial, restore the original files or start a new batch.
 If all trials for a task are discarded by `--retry-failed`, the next
 attempt can use new files.
 
-The grader check covers the selected file at batch selection time.
-Imported helpers and other external fixtures are outside its scope. Older checkpoints
-still use the digests they have. Verify any unrecorded inputs before the
-first resume, since the next checkpoint records them as the baseline.
+Checkpoints record the contents of `sandbox_files` by digest, using
+`environment.fixtures` when that list is empty. The runner checks the
+files again before upload. To retain any completed grade, including a
+failing one, restore the original inputs or start a new batch. If older
+results lack these digests, start a new batch for tasks with sandbox
+inputs. A retry retaining no grades can use newly downloaded files.
+
+New checkpoints also track files declared in `local_grader_files` and
+`sandbox_grader_files`. If a reference image or verification script changes,
+restore the original files or start a new batch before reusing grades.
+Identical files can move with the task. If an older checkpoint or legacy
+results lack those digests, start a new batch for tasks with grader files
+and retained grades, including failing grades. Tasks without grader files
+and retries that discard all errors and retain no grades can still resume.
+
+The grader code check covers the selected file at batch selection time.
+Imported helpers and other external fixtures are outside its scope.
+Check other unrecorded inputs before the first resume, since the next
+checkpoint records them as the baseline.
 
 New checkpoints also record the judge model ID. To reuse grades, including
 failed grades retained by `--retry-failed`, keep that ID or start a new batch.
@@ -533,6 +570,11 @@ A reply cut off at the length limit can still contain text. A tool
 result alone leaves the assistant turn unfinished. Restore the complete
 session or retry the trial with `--retry-failed`. A later completed reply
 counts even when timestamped session rows arrive out of order.
+
+After a successful retry, earlier `aborted` and `error` assistant messages
+remain in the trace with `openclaw_stop_reason`. The grader and simulated
+user skip these drafts. Tool dispatches, usage and turn counts remain
+available. Reconvert older sessions before regrading to recover these markers.
 
 In file order, a missing, invalid or backwards timestamp in the trace
 takes the previous event's time, starting at the earliest recorded instant.
@@ -654,10 +696,13 @@ whether a judge ran.
 For text, action and visual evaluations, the runner checks the raw JSON
 score before the judge limits it to the range 0–1. A non-finite score
 such as `"NaN"`, `"Infinity"` or `1e400` cannot replace a saved grade.
+The overall `score` must be between 0 and 1 inclusive. A reply of 2
+for two points out of ten used to produce a perfect score. It now
+leaves the previous grade intact. Return 0.2 for that verdict.
 Check the judge response and use `--retry-failed` to retry affected trials.
 A score without a reason keeps its full numeric value. For example,
 `{"score":1e-2}` means 0.01. A boolean or a repeated `score` field stops
-grading and preserves the previous grade. Finite numeric strings and
+grading and preserves the previous grade. Numeric strings in range and
 genuine zero scores remain valid.
 
 Use the top-level `score` for the overall verdict. A nested rubric score
@@ -772,6 +817,10 @@ Each task agent is configured with three tool policies working together:
 
 On POSIX systems, both launchers parse quoted arguments and escaped spaces in a service `command` string. They pass the arguments directly, without shell expansion or pipelines. An unmatched quote fails before launch. Use a YAML list to pass literal arguments.
 
+On Windows, the runner starts each mock service directly so it can wait
+for readiness and stop the service if startup fails. On POSIX, the
+launcher still applies the address-space limit before running the service.
+
 ### Two MCP Servers Per Task
 
 | Server | Purpose | Tool Examples |
@@ -785,10 +834,17 @@ resets or the HTTP response breaks after delivery, it only retries `Read`,
 `Write` and `BrowserScreenshot`, check the result before repeating the
 operation. The first request may have completed.
 
+For task IDs containing `__` or ending in `_`, reconvert the original
+session before grading. Conversion now removes the full task server name
+so successful calls count and discarded writes are checked against the audit.
+
 For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.
 An HTTP 200 response with an `error` field alone remains a successful dispatch.
+For `web_fetch`, grading and regrading also read the page's `status_code`
+from the JSON result text. A missing page no longer earns credit for a
+successful fetch. The trace keeps the original text and HTTP status.
 
 Declared task services start even when `health_check` is omitted or empty.
 Without a health URL, readiness is not probed; include one when the evaluation
@@ -810,6 +866,9 @@ If its JSON reply contains a nonblank top-level `error` string, the trace
 keeps the reply and records a failed tool result and dispatch (status 500).
 A later successful retry remains a separate success. Text inside a file
 read by `Read` does not set the operation status.
+For sandbox `Bash`, a negative `exit_code` means a timeout or termination
+by a signal. Reconvert affected sessions so these attempts count as failures.
+A positive exit code still counts as a completed command.
 
 Gateway health checks, including polling after a restart, and local mock service
 resets bypass HTTP proxies set in the environment. Set `gateway.port` in
@@ -837,10 +896,25 @@ or `--params` in the virtual tool request. Named pairs override JSON fields.
 Reconvert the original session before regrading if a trace lost request
 fields such as `job_id`. Conversion does not run commands or read argument files.
 
+Global options such as `--config` can appear before or after `call`.
+For example, `mcporter --config run.json call lookup` and
+`mcporter call --config run.json lookup` now produce the same tool record
+and use the same branch checks. Reconvert affected sessions before grading.
+
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
 The original exec record is unchanged. For compound commands the shell status
 can belong to another process, so the converter uses the existing diagnostics.
+
+A standalone background call reported as `running` needs a terminal
+`process` poll for the same session with a successful exit code of zero.
+Without that confirmation the virtual call counts as unanswered. Reconvert
+the recorded session before regrading. The original tool records stay intact.
+
+For a completed background call, the virtual tool record uses the terminal
+poll's nonempty `details.aggregated` output when available. This preserves
+page status codes even if a previous poll consumed the output. Older
+sessions without that field still use the poll text.
 
 The standalone converter reads audits directly from these loopback workers,
 ignoring HTTPX proxy and certificate environment settings for those requests.
@@ -871,6 +945,12 @@ For tasks that declare `gmail.sent`, the grader reads the Gmail mock's
 list to check required sends against discarded branches. An explicit
 `sent` list wins even when empty. Neither step rewrites the audit.
 Regrade existing traces to include previously missed sends.
+
+For tasks that declare `todo.created_tasks`, the grader and converter use
+successful `/todo/tasks/create` receipts from `todo.calls` when the list is
+missing. An explicit list, even an empty one, takes precedence. Regrade
+saved traces to include these receipts. If conversion finds a required
+write on a discarded branch, retry the trial with fresh mock services.
 
 ### Batch Cross-Task Isolation
 
@@ -928,8 +1008,8 @@ and preserves its metadata/grouping/order.
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
-| `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. |
-| `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. |
+| `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. Validates `--config`, `--report`, and `--tasks-string` (expanding leading `~` when home is available while preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing inputs) before `--cleanup` or task execution. |
+| `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. Validates `--config`, `--tasks-file`, `--sandbox-image`, task names, and batch selectors up front (expanding leading `~` only when home is available, preserving literal spaces and `./~/...`, and rejecting blank, NUL-byte, directory, non-directory-parent, or path-traversing values). |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/task_index_map.py` | Print 1-based task index mapping matching `discover_tasks --prefix` + `--range` |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
@@ -938,7 +1018,7 @@ and preserves its metadata/grouping/order.
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths, rejects blank/directory/malformed `--config`, and validates `--trace-dir`/`--output-dir` before scanning or writing) |
-| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG` before task loading or gateway checks, rejecting blank, control-character, directory, non-directory-ancestor, or unavailable-home `~` paths while preserving literal spaces and `./~/...`) |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_judge_multimodal.py` | Check whether the configured judge model supports vision input |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
@@ -946,12 +1026,15 @@ and preserves its metadata/grouping/order.
 In `scripts/check_api_key.py`, passing any of `--api-key`, `--base-url`, or
 `--model-id` enters direct-credential mode and requires all three to be
 non-blank (exiting with status 2 instead of falling back to
-`claw-eval/config.yaml`); explicit `--config` expands `~` and rejects blank or
-NUL-byte values with status 2. In `scripts/check_judge_multimodal.py`, explicit
-`--config`, `--model`, `--base-url`, and `--api-key` flags reject blank values
-(and NUL bytes in `--config`) with status 1 instead of falling back to config
-files, `JUDGE_*` environment variables, or the default base URL, and `--config`
-expands `~`.
+`claw-eval/config.yaml`); explicit `--config` expands leading `~` only when a
+non-blank home directory is available (preserving literal spaces and `./~/...`)
+and rejects blank values, control characters, directories, trailing separators,
+and non-directory ancestors with status 2 before probing. In
+`scripts/check_judge_multimodal.py`, explicit `--config`, `--model`,
+`--base-url`, and `--api-key` flags reject blank values with status 1 instead
+of falling back to config files, `JUDGE_*` environment variables, or the
+default base URL, and `--config` applies the same home-availability, control-character,
+and file-target validation before reading YAML or probing.
 
 For example, from `benchmark/claweval-runner`, the following runs a turn against
 the configured model. Use a dedicated evaluation gateway: the helper requires a
@@ -1144,6 +1227,10 @@ the metrics while leaving counts unchanged. New summaries record
 within each task so reordering attempts cannot flip the task verdict
 at the four-decimal pass boundary. The analyzer uses the original
 built-in `sum` for summaries without this field.
+
+If a task has no trial rows, the analyzer still checks the pass metrics
+but skips recomputing `avg_score`. A task's rounded average cannot recover
+the exact mean used in the batch score.
 
 Keep the original task order
 in `batch_results.json`. Like the runner, the script adds unrounded task

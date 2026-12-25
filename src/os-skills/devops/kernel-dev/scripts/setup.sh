@@ -20,14 +20,17 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
+# Detect architecture
+ARCH=$(uname -m)
+
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+KERNEL_VER=$(require_kernel_release)
+
 echo "========================================"
 echo "  Kernel Development Environment Setup"
 echo "========================================"
 echo ""
-
-# Detect architecture
-ARCH=$(uname -m)
-KERNEL_VER=$(uname -r)
 
 echo -e "${BLUE}Step 1: System Detection${NC}"
 echo "  Architecture: $ARCH"

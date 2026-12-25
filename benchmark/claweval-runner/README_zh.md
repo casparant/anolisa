@@ -69,18 +69,22 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 `tools.profile` 恢复为 `"coding"`），在删除目录前校验 `claweval-*` 智能体目录 ID，
 批量清理时会保留已有的目录链接，并保留包含或用于访问未归档会话记录的智能体目录及其链接。`ce-runner` 在每个任务前也会针对当前生效的
 `openclaw.json` 路径运行此脚本；如果脚本因其他原因失败，日志会给出警告，任务会
-在未应用 ClawEval 默认设置的情况下继续。设置 `OPENCLAW_CONFIG` 时，`ce-runner run`
-（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、按 UTF-8
-读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
+在未应用 ClawEval 默认设置的情况下继续。`ce_runner.infra` 与
+`ce_runner.skill_generator` 解析运行时 OpenClaw 配置及状态目录时，会在探测网关或写入前
+拒绝空白显式路径、Unicode 控制字符、目录或非目录父路径目标，以及主目录为空白/不可用时的
+`~` 或默认路径回退，同时保留字面空格并将 `./~/...` 锚定在当前目录。设置 `OPENCLAW_CONFIG`
+时，`ce-runner run`（含多模态网关请求）和 `ce-runner batch` 都会展开 `~`、去除首尾空白、
+按 UTF-8 读取配置，并在该环境变量为空白时回退到 `~/.openclaw/openclaw.json`。
 
 如果 `scripts/check_openclaw_env.py --fix` 需要重写这样的配置，也会保持上述三个文件
 不变。它仍会清理残留的进程、容器和目录，然后以状态码 2 退出。不加 `--fix` 时，脚本
 只读取配置，接受这样的文件。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
-`--config` / `-c` 参数时，会直接以状态码 2 报错退出，不再静默回退到
-`$OPENCLAW_CONFIG` 或 `~/.openclaw/openclaw.json`。省略 `--config` 时仍按环境变量或
-默认路径解析。
+`--config` / `-c`、含 NUL 字节的 `--config`、完整 setup 下的目录型 `--config`，或在主目录
+为空白/不可用时解析 `~/...` 或默认配置路径，都会在执行搭建或清理前以状态码 2 报错退出。
+省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
+解析；字面相对路径 `./~/...` 会锚定在当前目录，不会被展开到 `$HOME`。
 
 ### 不启动网关，单独运行单元测试
 
@@ -238,7 +242,7 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--parallel N` | 4 | 并行 agent worker 数 |
 | `--trials N` | 1 | 每任务试验次数(用于 pass@k) |
 | `--timeout N` | 600 | agent 超时(秒) |
-| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像 |
+| `--sandbox-image` | `claw-eval-agent:latest` | sandbox 的 Docker 镜像（指定时不可为空白，且禁止空白字符、控制字符或以 `-` 开头；会在 `--dry-run`、配置写入与容器启动前校验） |
 | `--tasks-file` | — | UTF-8 文本文件（兼容 BOM），每行一个精确任务目录名（路径自动去首尾空白并展开 `~`，禁止目录） |
 | `--tasks-string` | — | 逗号分隔的单段精确任务目录名（限定在 `--tasks-dir` 下，与 `--tasks-file` 互斥） |
 | `--filter` | — | 对任务目录名做不区分大小写的子串匹配；忽略父目录路径 |
@@ -317,6 +321,10 @@ NUL 字节的输入，并要求 `task.yaml` 为常规文件，避免空参数静
 `capture_failed` 标记，用 `--resume-from DIR --retry-failed` 重试。
 匹配列表为空或沙箱正常返回文件不存在时，仍由任务评分器判断。
 
+M089、M092、M095 和 M098 还需要 `sandbox_grader_files` 中的 PNG 参考图。
+运行器在智能体结束后采集这些图片。缺少参考图时，评分会停止并保留原成绩。
+若旧快照未采集这些图片，请重试该轮任务。智能体未生成的输出仍由任务评分器判断。
+
 使用 `take_recording.py` 的网页任务只将本次录制报告对应的编号帧交给视觉裁判。
 预览图仍保留在快照中。录制失败时不提供画面。若录制成功但报告不可读或帧缺失，
 评分会停止并保留原成绩。请恢复完整快照或重试该轮任务。
@@ -345,6 +353,12 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 或提示词发生变化，请恢复原来的 `task.yaml`，再从检查点续跑以保留已完成的评分。
 仅修改注释或 YAML 排版不影响运行。
 
+评分线程从队列取出试验时会再次核对任务定义。如果排队期间 `task.yaml`
+的解析结果发生变化，运行器会保留已保存的会话，并将这次试验记为错误。
+请恢复原文件，使用 `--resume-from DIR --retry-failed` 重试受影响的试验。
+转换和评分会读取同一份已核实的任务定义临时副本。两步之间的修改不会
+改变本次评分依据。查找评分器和解析相对路径时仍使用原任务目录。
+
 复用试验前，运行器会将解析后的 `task.yaml` 和实际选用的 `grader.py`
 与 `batch_checkpoint.json` 中各自的 SHA-256 摘要比对。可以移动任务或
 修改 YAML 注释。若评分器文件的任一字节发生变化，请恢复原文件或新建批次。
@@ -356,8 +370,19 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 请先恢复原文件，否则请新建批次。若 `--retry-failed` 丢弃了某个任务的
 全部试验，该任务可以使用新的附件。
 
-评分器检查以选择任务时的文件为准，不含其导入的模块和其他外部测试数据。
-旧检查点仍按已有摘要比对。首次续跑前请核对旧记录中缺少摘要的输入，
+检查点记录 `sandbox_files` 的内容摘要，列表为空时使用
+`environment.fixtures`。运行器在上传前再次核对。要保留已有成绩（包括
+未通过的成绩），请恢复原输入或另开批次。旧结果缺少摘要且任务声明了
+沙箱输入时，请另开批次。重试不保留任何成绩时可以使用新下载的文件。
+
+新检查点也会记录 `local_grader_files` 和 `sandbox_grader_files` 声明的
+文件摘要。参考图或验证脚本有变动时，请恢复原文件或新建批次，避免复用旧分数。
+文件内容相同时可以随任务迁移。如果旧检查点或旧结果缺少这些摘要，而任务声明了
+评分文件且要保留已有成绩（包括未通过的成绩），请新建批次。没有声明评分文件的
+任务，以及丢弃所有执行错误后没有保留成绩的重试，仍可续跑。
+
+评分器代码检查以选择任务时的文件为准，不含其导入的模块和其他外部测试数据。
+首次续跑前请核对旧记录中其他缺少摘要的输入，
 下次写入检查点时会将当前版本记录为后续比对的基准。
 
 新检查点还会记录评分模型 ID。复用成绩时，包括用 `--retry-failed` 保留未通过的
@@ -443,6 +468,10 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 工具返回结果后仍需助手完成回复。
 请恢复完整会话，或用 `--retry-failed` 重跑试验。带时间戳的会话记录即使乱序写入，
 只要在时间上有更晚的完整回复，转换就能继续。
+
+重试成功后，轨迹会保留先前因 `aborted` 或 `error` 中止的助手消息，
+并用 `openclaw_stop_reason` 标明原因。评分器和模拟用户会跳过这些草稿，
+保留工具调用、用量和轮数。请先重新转换旧会话以恢复标记，再进行评分。
 
 按文件顺序输出时，若时间戳缺失、无效或倒退，轨迹沿用上一事件的时间，
 起点为会话中最早的有效时间。这样，即使在不同时间重放，轨迹时间也不会倒退。
@@ -533,9 +562,11 @@ ClawEval 原生运行器在智能体执行异常时也会写入 `trace_end`。�
 
 对于文本、动作和视觉评估，运行器会在裁判将分数限制到 0–1 之前检查原始
 JSON 分数。`"NaN"`、`"Infinity"` 或 `1e400` 等非有限分数不能覆盖已保存的成绩。
+总分 `score` 须在 0 到 1 之间（含端点）。例如，满分 10 分得 2 分应返回
+0.2。直接返回 2 以前会被记为满分，现在会保留原成绩。
 裁判未附理由时仍按完整数值评分，例如 `{"score":1e-2}` 表示 0.01。
 布尔值或重复的 `score` 字段会使评分停止并保留原成绩。请检查裁判响应，
-并用 `--retry-failed` 重试受影响的试验。有限数值字符串和真实零分仍然有效。
+并用 `--retry-failed` 重试受影响的试验。范围内的数值字符串和真实零分仍然有效。
 
 裁判回复以最外层的 `score` 为总分。总分缺失或无效时，不能用嵌套的评分项分数
 替代。评分理由中的 `{name}` 等含花括号的文本会原样保留在调用日志中，
@@ -634,6 +665,9 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 
 在 POSIX 系统上，服务的 `command` 字符串支持引号和转义空格。两个启动器都将命令直接拆分为参数，不执行 shell 展开或管道。引号未闭合时，启动器会在创建进程前报错。若需逐字保留参数，也可以使用 YAML 列表。
 
+在 Windows 上，运行器直接启动模拟服务，以便等待服务就绪，并在启动失败时
+停止已启动的服务。在 POSIX 系统上，启动器仍会在执行服务前设置地址空间限制。
+
 ### 每个任务两个 MCP 服务器
 
 | 服务器 | 用途 | 工具示例 |
@@ -646,10 +680,17 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 对于 `Bash`、`Edit`、`Write` 和 `BrowserScreenshot`，首次操作可能已经完成，
 请先检查结果再决定是否重试。
 
+如果任务 ID 含有 `__` 或以 `_` 结尾，请先用原始会话重新转换轨迹再评分。
+转换器现在会去掉完整的任务服务器名，正确统计成功调用，并根据审计记录
+检查已舍弃分支的写入。
+
 使用原生模拟工具时，如果 OpenClaw 保留了 MCP 错误详情，转换器会把
 HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
 就被判定为调用失败。
+对 `web_fetch`，首次评分和重新评分都会读取 JSON 结果文本中的页面
+`status_code`，找不到的页面不会再获得成功读取的分数。轨迹保留原始文本
+和 HTTP 状态码。
 
 任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
 时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
@@ -669,6 +710,8 @@ HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 顶层的 `error` 是非空白字符串，轨迹会保留原始响应，并将工具结果和
 调用记录标为失败（状态码 500）。重试成功会单独记录为成功。
 `Read` 读出的文件正文不影响操作状态。
+沙箱 `Bash` 返回负数 `exit_code` 表示超时或进程被信号终止。请重新转换
+受影响的会话，使这些尝试计为失败。正数退出码仍表示命令已执行完毕。
 
 网关健康检查（包括重启后的轮询）和本地模拟服务的重置请求均绕过环境变量配置的
 HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 的整数。
@@ -691,9 +734,23 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 对象。单独指定的键值对覆盖 JSON 中的同名字段。若旧轨迹缺少 `job_id` 等
 请求字段，请先重新转换原始会话，再评分。转换过程不会执行命令或读取参数文件。
 
+`--config` 等全局选项可放在 `call` 前后。例如，
+`mcporter --config run.json call lookup` 和
+`mcporter call --config run.json lookup` 现在生成相同的工具记录，
+并执行相同的分支检查。请在评分前重新转换受影响的会话。
+
 单独执行 `mcporter call` 时，如果 OpenClaw 报告执行失败或返回非零整数退出码，
 转换器会将原本判为成功的虚拟工具调用记为 500，保留原始 exec 记录。
 复合命令的退出码可能来自其他进程，因此仍沿用已有的诊断信息判断。
+
+单独在后台执行的命令若返回 `running`，转换器会检查同一会话的 `process` 轮询结果。
+只有轮询确认命令已完成且退出码为零，才会按实际返回内容判定成功。
+未确认完成的虚拟调用按未应答处理。请在重新评分前重新转换原始会话。
+原始工具记录保持不变。
+
+后台命令成功完成后，虚拟工具记录会优先使用最后一次轮询中非空的
+`details.aggregated`。即使之前的轮询已读完输出，评分时仍能识别网页的
+实际状态码。缺少该字段的旧会话仍使用轮询文本。
 
 独立运行转换器时，会直接从上述回环地址读取审计数据，这些请求会忽略
 HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使代理能返回成功响应，
@@ -718,6 +775,11 @@ HTTPX 的代理和证书环境设置。必需的审计请求失败时，即使�
 `sent_messages` 列表。转换器也会用该列表检查必需的发信操作是否来自已舍弃的分支。
 若审计中已有 `sent` 列表，即使为空也以它为准。两个步骤都保留原始审计数据。
 对已有轨迹重新评分即可计入先前遗漏的发信记录。
+
+若任务声明了 `todo.created_tasks`，但审计中缺少该列表，评分器和转换器会从
+`todo.calls` 中读取 `/todo/tasks/create` 的成功回执。审计中已有的列表优先，
+即使该列表为空。对保存的轨迹重新评分即可计入这些回执。若转换时发现必需的
+写入来自已舍弃的分支，请用新的模拟服务重试该轮。
 
 ### 批量模式的跨任务隔离
 
@@ -773,8 +835,8 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
-| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。 |
-| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。 |
+| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。会在 `--cleanup` 和任务执行前校验 `--config`、`--report` 与 `--tasks-string`（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
+| `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。会在启动子进程前校验 `--config`、`--tasks-file`、`--sandbox-image`、任务名与批量筛选参数（仅在主目录可用时展开开头 `~`，保留字面空格与 `./~/...`，拒绝空白、含 NUL 字节、目录、非目录父路径或越界路径值）。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
@@ -783,18 +845,19 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
 | `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
-| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_judge_multimodal.py` | 检查裁判模型是否支持多模态（视觉）输入 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
 
 在 `scripts/check_api_key.py` 中，只要显式传入 `--api-key`、`--base-url` 或
 `--model-id` 之一，即进入直连凭据模式并要求三者均非空（否则以状态码 2 退出，
-不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 会展开 `~` 并拒绝空白
-或含 NUL 字节的路径（状态码 2）。在 `scripts/check_judge_multimodal.py` 中，显式
-传入的 `--config`、`--model`、`--base-url` 和 `--api-key` 拒绝空白值（以及
-`--config` 中的 NUL 字节）并以状态码 1 退出，不再静默回退到配置文件、`JUDGE_*`
-环境变量或默认 Base URL，且 `--config` 支持展开 `~`。
+不再静默回退到 `claw-eval/config.yaml`）；显式 `--config` 仅在主目录可用且非空
+时展开开头 `~`（保留字面空格与 `./~/...`），并在探测前拒绝空白、控制字符、
+目录、尾随路径分隔符或非目录父路径（状态码 2）。在 `scripts/check_judge_multimodal.py`
+中，显式传入的 `--config`、`--model`、`--base-url` 和 `--api-key` 拒绝空白值并
+以状态码 1 退出，不再静默回退到配置文件、`JUDGE_*` 环境变量或默认 Base URL，
+且 `--config` 会在读取配置或探测前执行相同的主目录可用性、控制字符和文件目标校验。
 
 例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
 请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
@@ -950,6 +1013,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 新汇总会记录 `"trial_score_sum": "fsum"`。运行器和分析脚本在每个任务内
 使用 `math.fsum` 累加有效试验的分数，避免试验顺序改变均分保留四位小数后
 的通过判定。对于没有该字段的旧汇总，分析脚本沿用内置的 `sum`。
+
+如果有任务缺少试验明细，分析脚本仍会核对通过指标，但会跳过 `avg_score` 的重算。
+任务均分经过舍入，无法还原计算整批分数时用的精确均值。
 
 请保留 `batch_results.json` 中的原始任务顺序。脚本与运行器都会按文件顺序累加未经舍入的
 任务均分，跳过没有有效试验的任务，最后将总平均分保留四位小数。调整顺序可能改变最后一位小数。

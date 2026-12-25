@@ -21,7 +21,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "devops" / "kernel-dev" / "s
 VERIFY_ENV_SH = SCRIPTS_DIR / "verify-env.sh"
 INSTALL_DEPS_SH = SCRIPTS_DIR / "install-deps.sh"
 KERNEL_VER = "6.6.102-5.3.1.alnx4.x86_64"
-VERIFY_REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm")
+VERIFY_REAL_TOOLS = ("grep", "cut", "head", "readlink", "ls", "wc", "mktemp", "cat", "rm", "dirname")
 INSTALL_REAL_TOOLS = ("grep", "dirname")
 
 DEFAULT_UNAME = (
@@ -145,6 +145,7 @@ def build_verify_fixture(
     script = root / "verify-env-under-test.sh"
     script.write_text(src, encoding="utf-8", newline="\n")
     script.chmod(0o755)
+    shutil.copy(SCRIPTS_DIR / "packages.sh", root)
     return bindir, script
 
 

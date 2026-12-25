@@ -258,7 +258,9 @@ Run settings 会展开 `output.output_dir`、`dataset.subset`、`agent.skills_di
 的 `--output`、`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata`，以及
 `token-report` 的 `--profiles-dir`、`--output`）均接受加引号的主目录路径，profile、
 日志、结果与报告会使用相同的展开路径。相对路径仍以工作目录为基准，HuggingFace
-数据集 ID 与名称内部的 tilde 字符保持字面含义。
+数据集 ID 与名称内部的 tilde 字符保持字面含义。Run settings、数据集解析与磁盘空间预检
+在展开 `~` 前缀时要求可用的非空主目录（主目录为空或不可用时会在写日志或环境检查前直接
+报错），拒绝空白和含 NUL 字节的路径，保持 `./~/...` 以工作目录为基准而不展开 `~` 并保留字面空格。
 
 #### Skill
 
@@ -283,6 +285,10 @@ swe-runner run \
 - `openclaw` 会把 skill 文本合并到每个实例工作区的 `AGENTS.md`。
 - `cosh` 会在 prompt 中加入使用该 skill 的指令。
 - 如果文件不存在，runner 会跳过 skill 注入并继续运行。
+- prompt/skill 加载接口与 `CoshAdapter` 会在启动 Docker 容器前校验 `skills_dir`、
+  `prompts_dir`、`cosh_path` 与 `instance_id`：拒绝空白或含控制字符（含 Unicode `Cc`）
+  的值、非目录资源根/祖先路径、主目录不可用的 `~` 路径及逃逸出目录的符号链接；
+  `./~/...` 保持锚定到当前工作目录，合法路径中的字面空格原样保留。
 
 #### Per-case prompt
 
@@ -436,7 +442,9 @@ OpenClaw profile、session 和 sandbox agent。
 
 1. adapter 显式传入的配置路径
 2. `OPENCLAW_CONFIG_PATH`
-3. `~/.openclaw/openclaw.json`
+3. `$OPENCLAW_STATE_DIR/openclaw.json`、`$OPENCLAW_HOME/openclaw.json` 或 `~/.openclaw/openclaw.json`
+
+以 `~` 开头的路径以及默认的 `~/.openclaw` 和主目录 profile 链接根路径要求可用且非空的主目录（在准备工作区前直接报错，不会静默回退到 `/`），拒绝 Unicode 控制字符，并保持相对路径 `./~/...` 以当前工作目录为基准而不展开 `~`。宿主机扩展和 Tokenless 可执行文件发现会动态解析主目录，不再在模块导入时冻结 `Path.home()`。
 
 如果基础配置文件不存在，runner 会为该实例 profile 写入空配置对象，然后继续
 按当前实例补充 sandbox 配置。
@@ -451,6 +459,11 @@ OpenClaw profile、session 和 sandbox agent。
 字符串或彼此不同，运行器会拒绝评估。请按模型拆分预测文件并分别评估。
 跳过的空补丁不参与此检查。
 
+SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型名里的
+`/` 会替换为 `__`。如果报告会覆盖预测文件或本地数据集，请更换
+`--run-id` 或 `--output`。运行器保留 `predictions.normalized.json` 这一文件名，
+不区分大小写。已有报告可以更新，但必须是独立的普通文件，不能是符号链接。
+
 重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
 `evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
 可以用 `--output` 指向新目录继续评测，再核查旧快照。
@@ -458,6 +471,10 @@ OpenClaw profile、session 和 sandbox agent。
 复用 `--run-id` 时，请保持数据集和分区不变。如果 SWE-bench 已保存 `run.json`，
 工具会在发布预测前核对解析后的数据集和分区。评测来源变化、`run.json` 无法读取
 或含有重复字段时，请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
+
+使用本地 `.json`、`.jsonl` 或 `.parquet` 文件评测时，请为每个选中的实例 ID
+只保留一行数据。同一 ID 的两行数据会共用一份评测结果。若选中的 ID 重复，
+`evaluate` 会在发布预测前停止。未选中的 ID 重复不影响本次评测。
 
 使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
 SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
@@ -645,6 +662,11 @@ swe-runner analyze-traces \
 `--openclaw-profiles-dir` 与 `--end` 均须配合 `--start` 或 `--run-metadata` 使用。
 正常运行和 `--dry-run` 都会在创建输出目录、写入日志或分析已有 trace 之前拒绝无效的采集参数。
 
+`analyze-traces` 也会在初始化日志、采集会话或导出 CSV 之前（包括 `--dry-run`）校验
+`--output`、`--trace-root`、`--openclaw-profiles-dir`、`--run-metadata` 以及元数据中的
+`openclaw_profile_dirs`：路径必须非空且不含控制字符，目录目标及其已有祖先路径不能是
+非目录，以 `~` 开头的路径要求可用的主目录，且 `./~/...` 相对路径与路径中的字面空格会原样保留。
+
 ### Analyze 参数速查
 
 | 参数 | 默认值 | 说明 |
@@ -673,6 +695,11 @@ swe-runner analyze-traces \
 同一会话内的用量不一致时，命令仍生成报告并以非零状态退出。
 缺少该列的旧库仍按整个数据库核对。没有计量轮次时也会核对全库，避免漏掉非零用量。
 多个会话都包含计量记录时，命令仍会报错。
+
+`token-report` 会在扫描 SQLite 库或写入 `report.json` 之前校验 `--arm`（非空且不含
+控制字符）、`--profiles-dir` 和 `--output`（非空、不含 NUL 字节，且 `--output` 不能
+指向目录等非常规文件）。以 `~` 开头的路径要求可用的主目录，主目录为空或不可用时会直接
+拒绝；`./~/...` 等相对路径保持在当前工作目录下，路径中的字面空格也会原样保留。
 
 ## 输出目录
 

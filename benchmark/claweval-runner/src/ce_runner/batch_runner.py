@@ -26,6 +26,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -62,8 +63,15 @@ from .infra import (check_gateway, cleanup_mock_services,
 from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
-from .preflight import find_missing_fixtures, run_preflight_checks
+from .preflight import (
+    _extract_declared_fixtures,
+    _resolve_fixture_path,
+    _resolve_project_root,
+    find_missing_fixtures,
+    run_preflight_checks,
+)
 from .sandbox import (
+    _read_local_grader_file,
     attach_local_grader_files,
     collect_env_snapshot,
     convert_and_grade_sandbox,
@@ -71,6 +79,7 @@ from .sandbox import (
     save_env_snapshot,
     trial_error_message,
 )
+from .sandbox_helpers import resolve_sandbox_image, validate_sandbox_image
 from .session_trace_converter import fetch_audit_data
 
 _INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
@@ -104,9 +113,31 @@ class _GradeTimer:
     wall_time_s: float
     submitted: float
 
-    def run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def run(
+        self,
+        check_definition: Callable[[str], dict],
+        task_id: str,
+        session_file: str,
+        task_yaml: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         try:
-            return convert_and_grade_sandbox(*args, **kwargs)
+            # Both subprocesses must read the definition checked at dequeue.
+            task = check_definition(task_yaml)
+            with tempfile.TemporaryDirectory(prefix="ce-task-") as folder:
+                snapshot = Path(folder) / "task.yaml"
+                snapshot.write_text(
+                    yaml.safe_dump(task, sort_keys=False), encoding="utf-8"
+                )
+                return convert_and_grade_sandbox(
+                    task_id,
+                    session_file,
+                    task_yaml,
+                    *args,
+                    task_snapshot=str(snapshot),
+                    **kwargs,
+                )
         finally:
             self.wall_time_s += time.monotonic() - self.submitted
 
@@ -137,6 +168,64 @@ def _prompt_file_digests(task: dict, task_yaml: str) -> list[str | None]:
             # The agent skips missing attachments. Adding one also changes
             # what the agent sees, even if task.yaml stays byte-identical.
             digests.append(None)
+    return digests
+
+
+def _sandbox_file_digests(task: dict, task_yaml: str) -> list[str | None]:
+    """Match SandboxRunner's upload order and task-local precedence."""
+    files = _extract_declared_fixtures(task)
+    if not files:
+        return []
+
+    root = Path(task_yaml).parent.resolve()
+    project = _resolve_project_root(root)
+    digests: list[str | None] = []
+    for name in files:
+        path = _resolve_fixture_path(root, name, project)
+        if (
+            path is None
+            and isinstance(name, str)
+            and "\x00" not in name
+            and not (root / name).exists()
+        ):
+            path = _resolve_fixture_path(project, name, project)
+        if path is None:
+            # Preflight reports missing downloads per trial. Do not abort
+            # unrelated tasks while collecting checkpoint metadata.
+            digests.append(None)
+        else:
+            with path.open("rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
+    return digests
+
+
+def _grader_file_digests(task: dict, task_yaml: str) -> list[str | None]:
+    """Fingerprint the answer keys in declaration order, without saving paths."""
+    local = task.get("local_grader_files", [])
+    sandbox = task.get("sandbox_grader_files", [])
+    for files in (local, sandbox):
+        if not isinstance(files, list) or not all(isinstance(n, str) for n in files):
+            raise ValueError(f"{task_yaml}: expected lists of grader file paths")
+    if not local and not sandbox:
+        return []
+
+    root = Path(task_yaml).parent.resolve()
+    digests: list[str | None] = []
+    for name in local:
+        data = _read_local_grader_file(root, name)
+        digests.append(None if data is None else hashlib.sha256(data).hexdigest())
+
+    if sandbox:
+        # SandboxRunner falls back to the project root for shared fixtures.
+        project = _resolve_project_root(root)
+        for name in sandbox:
+            path = _resolve_fixture_path(root, name, project)
+            if path is None and not (root / name).exists():
+                path = _resolve_fixture_path(project, name, project)
+            if path is None:
+                raise ValueError(f"{task_yaml}: invalid sandbox grader file: {name!r}")
+            with path.open("rb") as source:
+                digests.append(hashlib.file_digest(source, "sha256").hexdigest())
     return digests
 
 
@@ -189,6 +278,12 @@ def _collect_task_inputs(
         if isinstance(dialogue, dict) and dialogue.get("enabled"):
             metadata[task_id]["user_agent_enabled"] = True
         if include_graders:
+            inputs = _sandbox_file_digests(task, task_yaml)
+            if inputs:
+                metadata[task_id]["task_sandbox_files_sha256"] = inputs
+            references = _grader_file_digests(task, task_yaml)
+            if references:
+                metadata[task_id]["task_grader_files_sha256"] = references
             attachments = _prompt_file_digests(task, task_yaml)
             if attachments:
                 metadata[task_id]["task_attachment_sha256"] = attachments
@@ -309,6 +404,17 @@ def _run_batch(
         log(f"[ERROR] {error}")
         sys.exit(1)
 
+    raw_sandbox_image = getattr(args, "sandbox_image", None)
+    try:
+        sandbox_image = (
+            None
+            if raw_sandbox_image is None
+            else validate_sandbox_image(raw_sandbox_image)
+        )
+    except ValueError as error:
+        log(f"[ERROR] Invalid --sandbox-image: {error}")
+        sys.exit(1)
+
     raw_tasks_dir = getattr(args, "tasks_dir", None)
     if raw_tasks_dir is None:
         tasks_dir = os.path.join(_REPO_DIR, "claw-eval", "tasks")
@@ -327,7 +433,6 @@ def _run_batch(
     config_path = args.config
     timeout = args.timeout
     trials = args.trials
-    sandbox_image = getattr(args, "sandbox_image", None)
     chunk_size = getattr(args, "chunk_size", None)
     if chunk_size is None:
         chunk_size = parallel
@@ -477,7 +582,7 @@ def _run_batch(
     ordered_task_ids = list(task_meta.keys())
     yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
 
-    def checked_task(path: str) -> dict:
+    def checked_definition(path: str) -> dict:
         expected = yaml_to_task_id[path]
         task = load_task_yaml(path)
         if (
@@ -488,6 +593,18 @@ def _run_batch(
             raise ValueError(
                 f"Task definition changed for {expected} after selection. "
                 f"Restore {path} before resuming or start a new batch."
+            )
+        return task
+
+    def checked_task(path: str) -> dict:
+        task = checked_definition(path)
+        expected = yaml_to_task_id[path]
+        if _grader_file_digests(task, path) != task_meta[expected].get(
+            "task_grader_files_sha256", []
+        ):
+            raise ValueError(
+                f"Grader files changed for {expected} after selection. "
+                "Restore the original files or start a new batch."
             )
         if _prompt_file_digests(task, path) != task_meta[expected].get(
             "task_attachment_sha256", []
@@ -880,7 +997,7 @@ def _run_batch(
             from .sandbox_helpers import start_sandbox_container, stop_sandbox_container
 
             sandbox_host_port = slot["sandbox_host_port"]
-            sandbox_image_slot = slot.get("sandbox_image", "claw-eval-agent:latest")
+            sandbox_image_slot = resolve_sandbox_image(slot.get("sandbox_image"))
             run_id = f"{task_id}-t{trial}-{int(time.time())}"
             try:
                 handle = start_sandbox_container(
@@ -894,6 +1011,13 @@ def _run_batch(
                 # Inject task files into fresh container (no-op when empty).
                 runner = slot["sandbox_runner"]
                 task_def = slot["task_def"]
+                if _sandbox_file_digests(task, task_yaml) != task_meta[task_id].get(
+                    "task_sandbox_files_sha256", []
+                ):
+                    raise ValueError(
+                        f"Sandbox inputs changed for {task_id} after selection. "
+                        "Restore the original files or start a new batch."
+                    )
                 inject_sandbox_files(runner, handle, task_def, task_dir)
 
                 # Run agent
@@ -1125,9 +1249,15 @@ def _run_batch(
 
                 timer = _GradeTimer(exec_wt, time.monotonic())
                 gfut = grade_pool.submit(
-                    timer.run, task_id, session_file,
-                    task_yaml, trace_dir, judge_config,
-                    exec_result.get("env_snapshot_path"), sid,
+                    timer.run,
+                    checked_definition,
+                    task_id,
+                    session_file,
+                    task_yaml,
+                    trace_dir,
+                    judge_config,
+                    exec_result.get("env_snapshot_path"),
+                    sid,
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
                     dialogue=exec_result.get("dialogue"),
