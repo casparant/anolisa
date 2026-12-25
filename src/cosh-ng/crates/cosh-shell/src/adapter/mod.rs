@@ -437,6 +437,37 @@ impl AgentAdapter for AdapterInstance {
 }
 
 impl AdapterInstance {
+    /// Validate a live selection without starting a provider or changing defaults.
+    pub(crate) fn prepare_harness(&mut self) -> bool {
+        match self {
+            Self::CoshCore(core) => {
+                let Some(program) = session_assets::core_executable(&core.program) else {
+                    return false;
+                };
+                core.program = program;
+                true
+            }
+            Self::Agy(agy) => {
+                // Discovery can repair a stale path. Keep the conversation binding.
+                let program = crate::config::registered_agy()
+                    .and_then(|entry| entry.program)
+                    .or_else(|| {
+                        launch_path::executable("agy")?
+                            .into_os_string()
+                            .into_string()
+                            .ok()
+                    });
+                if let Some(program) = program {
+                    agy.program = Some(program);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn start_cancellable(
         &self,
         request: AgentRequest,

@@ -23,7 +23,7 @@ pub(super) fn render_slash_command<W: Write>(
     command: SlashCommand<'_>,
     event: &ShellEvent,
     blocks: &[CommandBlock],
-    adapter: &AdapterInstance,
+    adapter: &mut AdapterInstance,
     state: &mut InlineState,
     shell_cwd: Option<&str>,
     output: &mut W,
@@ -51,6 +51,9 @@ pub(super) fn render_slash_command<W: Write>(
     }
     match command {
         SlashCommand::Noop => Ok(true),
+        SlashCommand::Harness(arguments) => {
+            super::harness::command(arguments, adapter, state, output)
+        }
         SlashCommand::Auth => {
             crate::auth::runtime::trigger_auth_from_slash(adapter, state, output)?;
             Ok(false)

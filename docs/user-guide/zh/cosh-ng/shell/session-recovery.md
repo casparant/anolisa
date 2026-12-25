@@ -6,6 +6,11 @@
 
 ## 使用 agy 原生会话
 
+在已打开的增强型 Shell 中输入 `/harness discover` 可刷新共享清单，替换已登记的路径并清除已失效的默认项。
+用 `/harness` 打开选择器，或直接输入 `/harness agy` 和 `/harness native` 切换。
+切换会保留 Shell 进程、工作目录、环境变量和两个助手各自的会话，不修改共享默认项。
+请等当前请求和审批结束后再切换。
+
 先登录支持 `agy acp --stdio` 的 Antigravity CLI。在 PATH 能找到两个程序的终端里运行
 
 ```bash

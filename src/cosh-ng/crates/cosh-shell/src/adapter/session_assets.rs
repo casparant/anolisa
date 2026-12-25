@@ -32,7 +32,27 @@ fn resolve_gateway_executable() -> Result<PathBuf, String> {
     Ok(PathBuf::from("cosh-gateway"))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(super) fn core_executable(program: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let program = if let Some(asset) = linux::SESSION_ASSETS
+        .get()
+        .and_then(|assets| assets.core.as_ref())
+    {
+        // An admitted ELF remains usable via its descriptor even after replacement.
+        if asset.pinned()? {
+            return asset.program.to_str().map(str::to_owned);
+        }
+        asset.program.to_str()?
+    } else {
+        program
+    };
+    super::launch_path::executable(program)?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+pub(super) fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -106,6 +126,10 @@ mod linux {
     }
 
     impl SelectedExecutable {
+        pub(super) fn pinned(&self) -> Option<bool> {
+            self.native.as_ref().ok().map(Option::is_some)
+        }
+
         pub(super) fn capture(program: PathBuf, external: bool) -> Self {
             let native = if program.is_absolute() {
                 Self::open_native(&program, external)

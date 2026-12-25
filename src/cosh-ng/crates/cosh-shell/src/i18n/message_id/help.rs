@@ -235,3 +235,9 @@ macro_rules! cosh_root_help_ids {
         $next!($remaining, $($ids,)* CoshRootHelp,);
     };
 }
+
+macro_rules! harness_ids {
+    ($next:ident, $remaining:tt, $($ids:ident,)*) => {
+        $next!($remaining, $($ids,)* HelpSummaryHarness,);
+    };
+}

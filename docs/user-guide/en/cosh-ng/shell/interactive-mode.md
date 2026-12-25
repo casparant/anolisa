@@ -61,6 +61,10 @@ to use its existing isolation handling.
 | Command | Purpose |
 |---|---|
 | `/help` | Show the installed command set. |
+| `/harness` | Choose an assistant for the current Shell or refresh discovery. Press Esc to cancel. |
+| `/harness discover` | Refresh the shared registry with `cosh agent discover` and show the detected IDs. |
+| `/harness agy` | Route subsequent prompts to Antigravity over ACP. |
+| `/harness native` | Route subsequent prompts to cosh-core. |
 | `/agent` | Compose a one-shot cosh-core request with optional Skill and workspace references. |
 | `/health` | Run local health checks. |
 | `/bug <description>` | Build a reviewable, pre-filled bug-report URL. |
@@ -134,8 +138,8 @@ that starts with `@` requests a file or directory from the current workspace:
 - Rejected references are shown with their path and reason before the Agent
   turn starts, and are omitted from its structured reference context.
 
-Plain text without a Skill or references is also valid. Other provider runtimes
-leave `/agent` unavailable; an enhanced session can still use an ordinary
-natural-language request or multiline input instead.
+Plain text without a Skill or references is also valid. With agy, `/agent`
+opens the composer for text prompts. Core Skills and structured references
+are specific to cosh-core.
 
 For approval behavior, see [Tool approval](approval.md). For proactive failure help, see [AI analysis](ai-analysis.md).

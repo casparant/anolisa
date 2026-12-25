@@ -84,7 +84,7 @@ pub(crate) struct EvidenceRequestConsumer;
 impl RuntimeDispatcher {
     pub(crate) fn dispatch_inline_batch<W: Write>(
         snapshot: &ShellEventSnapshot,
-        adapter: &AdapterInstance,
+        adapter: &mut AdapterInstance,
         shell_label: &str,
         state: &mut InlineState,
         output: &mut W,
@@ -114,7 +114,7 @@ impl RuntimeDispatcher {
 fn render_inline_guidance_from_batch<W: Write>(
     snapshot: &ShellEventSnapshot,
     batch: &ShellEventBatch,
-    adapter: &AdapterInstance,
+    adapter: &mut AdapterInstance,
     shell_label: &str,
     state: &mut InlineState,
     output: &mut W,
@@ -174,6 +174,7 @@ fn render_inline_guidance_from_batch<W: Write>(
     // Task forms reuse Question/TextQuestion captures. Route them first and
     // reserve their answer events so QuestionConsumer never emits a false
     // "No pending question" notice for Task-owned input.
+    crate::slash::harness::handle_picker(action_events, adapter, state, output, event_index_base)?;
     crate::slash::render_task_form_actions(action_events, state, output, event_index_base)?;
     crate::slash::render_task_snapshot_actions(action_events, state, output, event_index_base)?;
     crate::runtime::startup::session::handle_initial_question_actions(
@@ -629,7 +630,7 @@ impl SlashConsumer {
     pub(crate) fn consume<W: Write>(
         events: &[ShellEvent],
         blocks: &[CommandBlock],
-        adapter: &AdapterInstance,
+        adapter: &mut AdapterInstance,
         state: &mut InlineState,
         output: &mut W,
         event_index_base: usize,

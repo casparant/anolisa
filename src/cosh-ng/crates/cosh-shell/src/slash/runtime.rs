@@ -11,7 +11,7 @@ use crate::slash::session::{render_session_card_actions, render_session_launch};
 pub(crate) fn render_slash_actions<W: Write>(
     events: &[ShellEvent],
     blocks: &[CommandBlock],
-    adapter: &AdapterInstance,
+    adapter: &mut AdapterInstance,
     state: &mut InlineState,
     output: &mut W,
     event_index_base: usize,
@@ -40,6 +40,16 @@ pub(crate) fn render_slash_actions<W: Write>(
 
         clear_shell_prompt_line(output)?;
         let restore_prompt = match parsed {
+            // Slash commands run before prompts in the same observer batch.
+            // Never redirect an earlier submission to a newer adapter.
+            Ok(SlashCommand::Harness(_))
+                if events[..idx]
+                    .iter()
+                    .any(crate::agent::intercept::is_standalone_agent_intercept) =>
+            {
+                super::harness::busy(state, output)?;
+                true
+            }
             Ok(command) => render_slash_command(
                 command,
                 event,

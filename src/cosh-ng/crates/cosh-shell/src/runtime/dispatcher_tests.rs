@@ -4,8 +4,34 @@ use crate::runtime::prelude::{AdapterInstance, FakeAgentAdapter, InlineState, Sh
 use crate::types::ShellEventKind;
 
 #[test]
+fn later_harness_command_cannot_redirect_an_earlier_prompt() {
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut state = InlineState::default();
+    let mut prompt = ShellEvent::user_input_intercepted("s", "an earlier request");
+    prompt.component = Some("natural_language".into());
+    let mut switch = ShellEvent::user_input_intercepted("s", "/harness native");
+    switch.component = Some("slash".into());
+    let mut output = Vec::new();
+    crate::slash::runtime::render_slash_actions(
+        &[prompt, switch],
+        &[],
+        &mut adapter,
+        &mut state,
+        &mut output,
+        0,
+    )
+    .expect("reject mixed batch");
+    assert!(matches!(adapter, AdapterInstance::Fake(_)));
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains(state.i18n().t(crate::i18n::MessageId::SessionBusyBody)),
+        "{text}"
+    );
+}
+
+#[test]
 fn dispatcher_advances_cursor_to_snapshot_end() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState::default();
     let mut output = Vec::new();
     let events = [
@@ -16,7 +42,7 @@ fn dispatcher_advances_cursor_to_snapshot_end() {
 
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &snapshot,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -57,7 +83,7 @@ fn deferred_upgrade_notice_renders_at_the_prompt_after_a_command() {
 }
 
 fn assert_deferred_upgrade_notice_renders_at(boundary: ShellEvent) {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         rendered_startup_banner: true,
         ..InlineState::default()
@@ -69,9 +95,14 @@ fn assert_deferred_upgrade_notice_renders_at(boundary: ShellEvent) {
     input.message = Some("echo drafting".to_string());
     let mut output = Vec::new();
     let first = ShellEventSnapshot::new(std::slice::from_ref(&input));
-    let actions =
-        RuntimeDispatcher::dispatch_inline_batch(&first, &adapter, "bash", &mut state, &mut output)
-            .expect("input dispatch should render");
+    let actions = RuntimeDispatcher::dispatch_inline_batch(
+        &first,
+        &mut adapter,
+        "bash",
+        &mut state,
+        &mut output,
+    )
+    .expect("input dispatch should render");
     RuntimeDispatcher::apply_actions(actions, &mut state);
     assert!(state.personalization.shell_input_active);
     assert!(!state.startup_upgrade.rendered);
@@ -81,7 +112,7 @@ fn assert_deferred_upgrade_notice_renders_at(boundary: ShellEvent) {
     let second = ShellEventSnapshot::new(&events);
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &second,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -95,7 +126,7 @@ fn assert_deferred_upgrade_notice_renders_at(boundary: ShellEvent) {
 
 #[test]
 fn deferred_upgrade_notice_renders_on_an_idle_tick_at_an_empty_prompt() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         rendered_startup_banner: true,
         shell_at_prompt: true,
@@ -105,9 +136,14 @@ fn deferred_upgrade_notice_renders_on_an_idle_tick_at_an_empty_prompt() {
     let mut output = Vec::new();
 
     let idle = ShellEventSnapshot::new(&[]);
-    let actions =
-        RuntimeDispatcher::dispatch_inline_batch(&idle, &adapter, "bash", &mut state, &mut output)
-            .expect("idle dispatch should render");
+    let actions = RuntimeDispatcher::dispatch_inline_batch(
+        &idle,
+        &mut adapter,
+        "bash",
+        &mut state,
+        &mut output,
+    )
+    .expect("idle dispatch should render");
     RuntimeDispatcher::apply_actions(actions, &mut state);
 
     let output = String::from_utf8(output).expect("UTF-8 output");
@@ -117,7 +153,7 @@ fn deferred_upgrade_notice_renders_on_an_idle_tick_at_an_empty_prompt() {
 
 #[test]
 fn deferred_upgrade_notice_idle_tick_leaves_an_active_draft_alone() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         rendered_startup_banner: true,
         shell_at_prompt: true,
@@ -128,9 +164,14 @@ fn deferred_upgrade_notice_idle_tick_leaves_an_active_draft_alone() {
     let mut output = Vec::new();
 
     let idle = ShellEventSnapshot::new(&[]);
-    let actions =
-        RuntimeDispatcher::dispatch_inline_batch(&idle, &adapter, "bash", &mut state, &mut output)
-            .expect("idle dispatch should render");
+    let actions = RuntimeDispatcher::dispatch_inline_batch(
+        &idle,
+        &mut adapter,
+        "bash",
+        &mut state,
+        &mut output,
+    )
+    .expect("idle dispatch should render");
     RuntimeDispatcher::apply_actions(actions, &mut state);
 
     assert!(!state.startup_upgrade.rendered);
@@ -139,7 +180,7 @@ fn deferred_upgrade_notice_idle_tick_leaves_an_active_draft_alone() {
 
 #[test]
 fn deferred_upgrade_notice_idle_tick_waits_for_a_fresh_prompt_boundary() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         rendered_startup_banner: true,
         ..InlineState::default()
@@ -148,9 +189,14 @@ fn deferred_upgrade_notice_idle_tick_waits_for_a_fresh_prompt_boundary() {
     let mut output = Vec::new();
 
     let idle = ShellEventSnapshot::new(&[]);
-    let actions =
-        RuntimeDispatcher::dispatch_inline_batch(&idle, &adapter, "bash", &mut state, &mut output)
-            .expect("idle dispatch should defer");
+    let actions = RuntimeDispatcher::dispatch_inline_batch(
+        &idle,
+        &mut adapter,
+        "bash",
+        &mut state,
+        &mut output,
+    )
+    .expect("idle dispatch should defer");
     RuntimeDispatcher::apply_actions(actions, &mut state);
 
     assert!(!state.startup_upgrade.rendered);
@@ -166,7 +212,7 @@ fn command_activity_evidence_holds_across_cumulative_snapshots() {
     // parser's append-only event vec), so a later snapshot is a
     // superset of an earlier one and the recomputed flag can never
     // regress to `false`.
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState::default();
     let mut output = Vec::new();
 
@@ -174,7 +220,7 @@ fn command_activity_evidence_holds_across_cumulative_snapshots() {
     let with_activity = ShellEventSnapshot::new(std::slice::from_ref(&marker));
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &with_activity,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -187,7 +233,7 @@ fn command_activity_evidence_holds_across_cumulative_snapshots() {
     let later_snapshot = ShellEventSnapshot::new(&cumulative);
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &later_snapshot,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -250,7 +296,7 @@ fn dispatcher_records_the_latest_shell_prompt_cwd_report() {
     // prompt-time report: the most recent `ShellReady` cwd wins, and
     // later dispatches over the cumulative stream keep it even when
     // no new report arrived.
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState::default();
     let mut output = Vec::new();
 
@@ -258,7 +304,7 @@ fn dispatcher_records_the_latest_shell_prompt_cwd_report() {
     let snapshot = ShellEventSnapshot::new(&reports);
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &snapshot,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -275,7 +321,7 @@ fn dispatcher_records_the_latest_shell_prompt_cwd_report() {
     let later_snapshot = ShellEventSnapshot::new(&cumulative);
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &later_snapshot,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -291,7 +337,7 @@ fn dispatcher_records_the_latest_shell_prompt_cwd_report() {
 
 #[test]
 fn idle_dispatch_reuses_ledger_until_new_events_arrive() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState::default();
     let mut output = Vec::new();
     let mut events = vec![
@@ -306,11 +352,11 @@ fn idle_dispatch_reuses_ledger_until_new_events_arrive() {
         ),
     ];
 
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert_eq!(state.session_blocks.len(), 1);
     assert_eq!(state.control.ledger_rebuild_count(), 1);
 
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert_eq!(state.session_blocks.len(), 1);
     assert_eq!(
         state.control.ledger_rebuild_count(),
@@ -329,7 +375,7 @@ fn idle_dispatch_reuses_ledger_until_new_events_arrive() {
             "/tmp/cmd-2",
         ),
     ]);
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
 
     assert_eq!(state.session_blocks.len(), 2);
     assert_eq!(state.control.ledger_rebuild_count(), 2);
@@ -337,7 +383,7 @@ fn idle_dispatch_reuses_ledger_until_new_events_arrive() {
 
 fn dispatch_and_apply(
     events: &[ShellEvent],
-    adapter: &AdapterInstance,
+    adapter: &mut AdapterInstance,
     state: &mut InlineState,
     output: &mut Vec<u8>,
 ) {
@@ -357,7 +403,7 @@ fn pty_input_invalidates_the_prompt_cwd_report() {
     // shell sits, so it must be dropped until a newer cwd-bearing
     // marker arrives — and a fresh ShellReady after the input
     // restores the evidence with the shell's current directory.
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState::default();
     let mut output = Vec::new();
 
@@ -365,7 +411,7 @@ fn pty_input_invalidates_the_prompt_cwd_report() {
     let snapshot = ShellEventSnapshot::new(&stale);
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &snapshot,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -385,7 +431,7 @@ fn pty_input_invalidates_the_prompt_cwd_report() {
     let snapshot = ShellEventSnapshot::new(&refreshed);
     let actions = RuntimeDispatcher::dispatch_inline_batch(
         &snapshot,
-        &adapter,
+        &mut adapter,
         "bash",
         &mut state,
         &mut output,
@@ -401,18 +447,18 @@ fn pty_input_invalidates_the_prompt_cwd_report() {
 
 #[test]
 fn prompt_input_after_command_completion_marks_the_shell_active() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState::default();
     let mut output = Vec::new();
     let mut completed = shell_ready_event("/tmp");
     completed.kind = ShellEventKind::CommandCompleted;
     let mut events = vec![completed];
 
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(state.shell_at_prompt);
 
     events.push(prompt_input_event());
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(
         !state.shell_at_prompt,
         "input at the new prompt must win before the next preexec marker"
@@ -421,7 +467,7 @@ fn prompt_input_after_command_completion_marks_the_shell_active() {
 
 #[test]
 fn queued_typeahead_blocks_upgrade_notice_after_command_completion() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         rendered_startup_banner: true,
         ..InlineState::default()
@@ -436,20 +482,20 @@ fn queued_typeahead_blocks_upgrade_notice_after_command_completion() {
         completed.clone(),
     ];
 
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(!state.shell_at_prompt);
     assert_eq!(state.pending_shell_submits, 1);
     assert!(!state.startup_upgrade.rendered);
     assert!(output.is_empty());
 
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(
         !state.startup_upgrade.rendered,
         "an idle poll must not render over a queued typeahead submission"
     );
 
     events.push(completed);
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(state.shell_at_prompt);
     assert_eq!(state.pending_shell_submits, 0);
     assert!(state.startup_upgrade.rendered);
@@ -457,7 +503,7 @@ fn queued_typeahead_blocks_upgrade_notice_after_command_completion() {
 
 #[test]
 fn reconciled_prompt_ready_clears_a_foreground_consumed_submit() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         pending_shell_submits: 1,
         ..InlineState::default()
@@ -466,7 +512,7 @@ fn reconciled_prompt_ready_clears_a_foreground_consumed_submit() {
 
     dispatch_and_apply(
         &[reconciled_prompt_event("painted")],
-        &adapter,
+        &mut adapter,
         &mut state,
         &mut output,
     );
@@ -477,7 +523,7 @@ fn reconciled_prompt_ready_clears_a_foreground_consumed_submit() {
 
 #[test]
 fn reconciled_occupied_prompt_clears_submit_debt_without_claiming_idleness() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let mut state = InlineState {
         pending_shell_submits: 1,
         ..InlineState::default()
@@ -485,14 +531,14 @@ fn reconciled_occupied_prompt_clears_submit_debt_without_claiming_idleness() {
     let mut output = Vec::new();
     let mut events = vec![reconciled_prompt_event("occupied")];
 
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(!state.shell_at_prompt);
     assert_eq!(state.pending_shell_submits, 0);
 
     let mut completed = shell_ready_event("/tmp");
     completed.kind = ShellEventKind::CommandCompleted;
     events.extend([prompt_submit_event(1), completed]);
-    dispatch_and_apply(&events, &adapter, &mut state, &mut output);
+    dispatch_and_apply(&events, &mut adapter, &mut state, &mut output);
     assert!(state.shell_at_prompt);
     assert_eq!(state.pending_shell_submits, 0);
 }
@@ -536,7 +582,7 @@ fn personal_idle_tracks_whether_the_shell_input_line_is_empty() {
 
 #[test]
 fn busy_shell_updates_the_analyzer_foreground_gate() {
-    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut adapter = AdapterInstance::Fake(FakeAgentAdapter);
     let cancellation =
         crate::recommendation::personal_analysis_runtime::AnalyzerCancellation::new();
     let mut state = InlineState {
@@ -552,8 +598,14 @@ fn busy_shell_updates_the_analyzer_foreground_gate() {
     )];
     let snapshot = ShellEventSnapshot::new(&events);
 
-    RuntimeDispatcher::dispatch_inline_batch(&snapshot, &adapter, "bash", &mut state, &mut output)
-        .expect("dispatch should render");
+    RuntimeDispatcher::dispatch_inline_batch(
+        &snapshot,
+        &mut adapter,
+        "bash",
+        &mut state,
+        &mut output,
+    )
+    .expect("dispatch should render");
 
     assert!(!cancellation.foreground_idle());
 }

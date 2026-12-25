@@ -414,7 +414,7 @@ pub(super) fn render_usage<W: Write>(state: &InlineState, output: &mut W) -> std
 /// compaction lifecycle — running compactor, finished-but-unrendered
 /// completion, or recommended automatic attempt — could be invalidated by the
 /// mutation.
-pub(super) fn session_management_idle(state: &InlineState) -> bool {
+pub(in crate::slash) fn session_management_idle(state: &InlineState) -> bool {
     session_interaction_idle(state) && !crate::slash::session::compaction_pending_or_active(state)
 }
 

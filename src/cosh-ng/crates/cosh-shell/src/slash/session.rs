@@ -1,7 +1,7 @@
 mod command;
 mod compact;
 mod fresh;
-mod panel;
+pub(super) mod panel;
 mod selection;
 mod state;
 #[cfg(test)]

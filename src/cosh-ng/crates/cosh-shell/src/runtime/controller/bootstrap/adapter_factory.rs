@@ -17,9 +17,12 @@ pub(super) fn build_adapter(kind: AdapterKind) -> AdapterInstance {
         }
         other => other,
     };
-    crate::adapter::admit_session_assets(match &adapter {
-        AdapterInstance::CoshCore(core) => Some(&core.program),
-        _ => None,
-    });
+    // Admit Core at startup even when the first turn goes to agy. Linux
+    // pins the session assets once, before a later /harness native.
+    let core_program = match &adapter {
+        AdapterInstance::CoshCore(core) => core.program.clone(),
+        _ => crate::adapter::CoshCoreAdapter::default().program,
+    };
+    crate::adapter::admit_session_assets(Some(&core_program));
     adapter
 }

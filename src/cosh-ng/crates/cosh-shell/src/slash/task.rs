@@ -433,7 +433,7 @@ impl TaskTranscript {
     }
 }
 
-fn run_gateway(arguments: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
+pub(super) fn run_gateway(arguments: &[&str], stdin: Option<&[u8]>) -> Result<Output, String> {
     let program = gateway_executable()?;
     let mut command = crate::adapter::command_with_trusted_startup_path(program);
     if arguments.first() == Some(&"task") {

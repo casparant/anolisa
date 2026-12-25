@@ -480,7 +480,11 @@ mod tests {
             MessageId::StartupLegacyBashNotice as usize
         );
         assert_eq!(
-            MessageId::StartupLegacyBashNotice as usize,
+            MessageId::StartupLegacyBashNotice as usize + 1,
+            MessageId::HelpSummaryHarness as usize
+        );
+        assert_eq!(
+            MessageId::HelpSummaryHarness as usize,
             MessageId::ALL.len() - 1
         );
     }

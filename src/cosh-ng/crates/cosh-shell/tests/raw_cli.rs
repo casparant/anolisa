@@ -62,6 +62,8 @@ mod failed_command;
 mod failopen;
 #[path = "raw_cli/failure_context.rs"]
 mod failure_context;
+#[path = "raw_cli/harness.rs"]
+mod harness;
 #[cfg(target_os = "linux")]
 #[path = "raw_cli/health_banner.rs"]
 mod health_banner;

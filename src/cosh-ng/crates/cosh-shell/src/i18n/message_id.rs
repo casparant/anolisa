@@ -131,4 +131,5 @@ collect_message_ids!([
     guide_ai_management_navigation_ids,
     approval_disclosure_ids,
     startup_legacy_bash_ids,
+    harness_ids,
 ],);

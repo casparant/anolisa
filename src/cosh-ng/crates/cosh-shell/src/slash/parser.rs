@@ -17,6 +17,7 @@ pub(super) enum SlashCommand<'a> {
     Help,
     Bug(&'a str),
     Agent,
+    Harness(&'a str),
     Auth,
     Audit(&'a str),
     Hooks(Option<&'a str>, Option<&'a str>, Option<&'a str>),
@@ -63,6 +64,7 @@ impl<'a> SlashCommand<'a> {
         Ok(match token {
             "/help" => Some(Self::Help),
             "/agent" => Some(Self::Agent),
+            "/harness" => Some(Self::Harness(input.trim_start()[token.len()..].trim())),
             "/auth" => Some(Self::Auth),
             "/hooks" => {
                 let sub = parts.next();
@@ -157,6 +159,7 @@ fn parser_owned_command(token: &str) -> bool {
         token,
         "/help"
             | "/agent"
+            | "/harness"
             | "/auth"
             | "/hooks"
             | "/mode"

@@ -568,7 +568,7 @@ fn agent_request_from_pending_insight(
     )
 }
 
-fn is_standalone_agent_intercept(event: &ShellEvent) -> bool {
+pub(crate) fn is_standalone_agent_intercept(event: &ShellEvent) -> bool {
     event.kind == ShellEventKind::UserInputIntercepted
         && (matches!(
             event.component.as_deref(),

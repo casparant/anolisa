@@ -6,6 +6,13 @@ With the cosh-core adapter, `cosh` can resume an Agent conversation saved for th
 
 ## Use an agy conversation
 
+In an open enhanced Shell, type `/harness discover` to refresh the shared
+registry. This replaces the saved paths and clears an unavailable default.
+Use `/harness` to choose, or enter `/harness agy` or `/harness native` directly.
+Switching preserves the Shell process, working directory, environment and
+each assistant's conversation. It does not change the shared preference.
+Wait for active requests and approvals to finish before switching.
+
 Use an authenticated Antigravity CLI with `agy acp --stdio` support. In a
 terminal with both commands on PATH, run:
 

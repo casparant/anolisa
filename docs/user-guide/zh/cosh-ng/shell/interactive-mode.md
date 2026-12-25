@@ -57,6 +57,10 @@
 |---|---|
 | `/help` | 查看已安装版本支持的命令。 |
 | `/agent` | 编辑一次性 cosh-core 请求，可选择 Skill 并引用工作空间路径。 |
+| `/harness` | 为当前终端选择助手或重新探测。按 Esc 取消。 |
+| `/harness discover` | 调用 `cosh agent discover` 刷新共享清单，显示探测到的 ID。 |
+| `/harness agy` | 通过 ACP 把后续请求交给 Antigravity。 |
+| `/harness native` | 把后续请求交给 cosh-core。 |
 | `/health` | 运行本地健康检查。 |
 | `/bug <description>` | 构建可检查的预填 bug 报告 URL。 |
 | `/status`（`/about`） | 查看运行时、Provider和会话状态。 |
@@ -117,7 +121,6 @@ Agent 文本。单独的 `/` 打开命令菜单；完整的已注册命令名优
 - Agent turn 开始前，界面会显示每个被拒绝引用的路径和原因；这些引用不会进入
   结构化引用上下文。
 
-不指定 Skill 或引用的纯文本请求同样有效。其他 provider runtime 不提供`/agent`；
-增强会话仍可直接输入自然语言请求或使用多行输入。
+不指定 Skill 或引用的纯文本请求同样有效。使用 agy 时也可用 `/agent` 编辑纯文本请求。Core 的 Skill 和结构化引用仅适用于 cosh-core。
 
 审批行为见[工具审批](approval.md)，主动的失败帮助见[AI分析](ai-analysis.md)。

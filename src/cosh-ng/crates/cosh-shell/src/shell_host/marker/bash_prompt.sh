@@ -402,7 +402,11 @@ _cosh_report_startup_environment_once() {
 }
 _cosh_bounded_prompt_marker() {
   local readline_fragment=""
-  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+  if (( BASH_VERSINFO[0] < 4 )); then
+    # macOS Bash 3.2 cannot rewrite READLINE_LINE from a bind -x callback.
+    # Let the relay intercept slash commands before they reach exec.
+    readline_fragment=',"rl":false'
+  elif [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
     readline_fragment=',"rl":false'
     # The saved trap list ends with DEBUG when set. Bash runs that trap
     # before a bind-x callback, where extdebug can also veto the callback.

@@ -26,7 +26,7 @@ pub(crate) use bootstrap::{
 fn render_raw_inline_event_view<W: Write>(
     view: ShellEventView<'_>,
     output: &mut W,
-    adapter: &AdapterInstance,
+    adapter: &mut AdapterInstance,
     shell_label: &str,
     inline_state: &mut InlineState,
 ) -> std::io::Result<RawObserverAction> {
@@ -158,7 +158,7 @@ fn render_raw_inline_events<W: Write>(
     render_raw_inline_event_view(
         ShellEventView::new(0, events),
         output,
-        adapter,
+        &mut adapter.clone(),
         shell_label,
         inline_state,
     )
@@ -257,8 +257,13 @@ pub(crate) fn render_inline_guidance<W: Write>(
     let snapshot = ShellEventSnapshot::new(events);
     let previous_cursor = state.control.event_cursor();
     state.control.set_event_cursor(Default::default());
-    let actions =
-        RuntimeDispatcher::dispatch_inline_batch(&snapshot, adapter, shell_label, state, output)?;
+    let actions = RuntimeDispatcher::dispatch_inline_batch(
+        &snapshot,
+        &mut adapter.clone(),
+        shell_label,
+        state,
+        output,
+    )?;
     RuntimeDispatcher::apply_actions(actions, state);
     state.control.set_event_cursor(previous_cursor);
     Ok(())
@@ -271,6 +276,9 @@ pub(crate) fn pending_card_capture(state: &InlineState) -> Option<RawInputCaptur
     // #1721 D13: an open draft card owns every keystroke until submit/cancel.
     if let Some(draft) = state.prompt_draft.as_ref() {
         return Some(draft.capture());
+    }
+    if let Some(capture) = crate::slash::harness::capture(state) {
+        return Some(capture);
     }
     if let Some(capture) = crate::slash::pending_task_form_capture(state) {
         return Some(capture);

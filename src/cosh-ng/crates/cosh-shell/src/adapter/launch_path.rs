@@ -15,6 +15,25 @@ pub(crate) fn record_trusted_startup_path(path: String) {
     let _ = TRUSTED_STARTUP_PATH.set(path);
 }
 
+/// Resolve explicit interactive choices with the provider's startup PATH.
+pub(super) fn executable(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(name);
+    if path.is_absolute() {
+        return super::session_assets::is_executable_file(path).then(|| path.to_owned());
+    }
+    if path.components().count() != 1 {
+        return None;
+    }
+    let search = TRUSTED_STARTUP_PATH
+        .get()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&search)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| super::session_assets::is_executable_file(candidate))
+}
+
 /// Builds a provider command with the trusted startup PATH. Without a report
 /// the child keeps the inherited environment and program lookup behavior.
 pub(crate) fn command_with_trusted_startup_path(program: impl AsRef<OsStr>) -> Command {

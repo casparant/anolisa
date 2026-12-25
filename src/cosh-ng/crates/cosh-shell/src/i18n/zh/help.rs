@@ -148,6 +148,7 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "使用 /config language [auto|en-US|zh-CN]。设置立即生效；Agent 回复跟随你的提问语言。"
         }
         MessageId::HelpGroupSessions => "会话",
+        MessageId::HelpSummaryHarness => "探测 Agent，或在当前终端切换 agy 和原生助手",
         MessageId::HelpSummarySession => "查找、恢复和清理智能体会话",
         MessageId::HelpSummaryTask => "委托并查看本机持久 Agent Task",
         MessageId::HelpGroupRegistry => "注册表",

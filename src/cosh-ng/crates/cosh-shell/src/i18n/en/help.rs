@@ -156,6 +156,7 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "Use /config language [auto|en-US|zh-CN]. Takes effect immediately; agent replies follow your message language."
         }
         MessageId::HelpGroupSessions => "Sessions",
+        MessageId::HelpSummaryHarness => "discover agents or switch this Shell between agy and native",
         MessageId::HelpSummarySession => "discover, resume, and clear Agent sessions",
         MessageId::HelpSummaryTask => "delegate and inspect persistent local Agent Tasks",
         MessageId::HelpGroupRegistry => "Registry",

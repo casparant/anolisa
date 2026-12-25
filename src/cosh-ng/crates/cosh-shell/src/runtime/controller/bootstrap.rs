@@ -89,7 +89,7 @@ pub(crate) fn run_raw(
     } else {
         shell_kind
     };
-    let adapter = build_adapter(kind);
+    let mut adapter = build_adapter(kind);
 
     // Missing/unsupported shell selections are user-facing usage errors, not a
     // fresh-login lockout; report them before directory allocation or any
@@ -424,7 +424,7 @@ pub(crate) fn run_raw(
                     render_raw_inline_event_view(
                         events,
                         output,
-                        &adapter,
+                        &mut adapter,
                         "bash",
                         &mut inline_state,
                     )
@@ -434,7 +434,13 @@ pub(crate) fn run_raw(
                 run_raw_interactive_zsh_with_event_view(&config, |events, output| {
                     #[cfg(debug_assertions)]
                     maybe_inject_failopen_panic("post-spawn", &effects);
-                    render_raw_inline_event_view(events, output, &adapter, "zsh", &mut inline_state)
+                    render_raw_inline_event_view(
+                        events,
+                        output,
+                        &mut adapter,
+                        "zsh",
+                        &mut inline_state,
+                    )
                 })
             }
             RawShellKind::MissingShellValue | RawShellKind::Unsupported(_) => {

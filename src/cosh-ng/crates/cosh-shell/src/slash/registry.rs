@@ -241,6 +241,14 @@ pub fn slash_command_registry() -> &'static [SlashCommandSpec] {
             state: SlashCommandState::Public,
         },
         SlashCommandSpec {
+            name: "/harness",
+            usage: "/harness [discover|agy|native]",
+            summary_id: MessageId::HelpSummaryHarness,
+            group: Some("Sessions"),
+            scope: "session",
+            state: SlashCommandState::Public,
+        },
+        SlashCommandSpec {
             name: "/select",
             usage: "/select N",
             summary_id: MessageId::HelpSummarySelect,

@@ -269,8 +269,16 @@ exit 0"#,
     let command = SlashCommand::Skills(Some("list"), None);
 
     // shell_cwd=None simulates the Rust intercept path.
-    render_slash_command(command, &event, &[], &adapter, &mut state, None, &mut buf)
-        .expect("render_slash_command should succeed");
+    render_slash_command(
+        command,
+        &event,
+        &[],
+        &mut adapter.clone(),
+        &mut state,
+        None,
+        &mut buf,
+    )
+    .expect("render_slash_command should succeed");
 
     let _ = std::fs::remove_file(script);
     let output = String::from_utf8(buf).unwrap();
@@ -320,8 +328,16 @@ exit 0"#,
     let command = SlashCommand::Skills(Some("list"), None);
 
     // Both event cwd and dispatcher prompt cwd are unavailable.
-    render_slash_command(command, &event, &[], &adapter, &mut state, None, &mut buf)
-        .expect("render_slash_command should succeed");
+    render_slash_command(
+        command,
+        &event,
+        &[],
+        &mut adapter.clone(),
+        &mut state,
+        None,
+        &mut buf,
+    )
+    .expect("render_slash_command should succeed");
 
     let _ = std::fs::remove_file(script);
 

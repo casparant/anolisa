@@ -7,6 +7,7 @@ pub(super) mod debug;
 pub(super) mod extensions;
 #[cfg(test)]
 mod extensions_tests;
+pub(crate) mod harness;
 pub(super) mod health;
 pub(super) mod hooks;
 #[cfg(test)]

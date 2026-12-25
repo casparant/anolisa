@@ -595,7 +595,7 @@ mod tests {
         );
         assert_eq!(
             candidate_inline_hint("/h"),
-            Some("/health · /hooks".to_string())
+            Some("/health · /hooks · /harness".to_string())
         );
         // `/mode` has two specs but deduplicates to one candidate name.
         assert_eq!(
