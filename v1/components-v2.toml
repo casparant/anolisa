@@ -1,0 +1,5 @@
+schema_version = 2
+
+[[components]]
+name = "cosh-ng"
+targets = [{ os = "macos", arch = "aarch64" }, { os = "macos", arch = "x86_64" }, { os = "linux", arch = "aarch64" }, { os = "linux", arch = "x86_64" }]
