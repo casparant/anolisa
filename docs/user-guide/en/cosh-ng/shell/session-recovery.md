@@ -4,7 +4,39 @@
 
 With the cosh-core adapter, `cosh` can resume an Agent conversation saved for the current workspace. Recovery restores the messages available to the model; it does not restore terminal processes, old terminal output, approval cards, or other transient UI state.
 
+## Use an agy conversation
+
+Use an authenticated Antigravity CLI with `agy acp --stdio` support. In a
+terminal with both commands on PATH, run:
+
+```bash
+cosh agent discover --default agy
+cosh
+```
+
+The first natural-language prompt in the new enhanced Shell creates a
+native agy conversation. Ordinary Shell commands do not create one.
+Each subsequent prompt resumes the same UUID. The adapter sends the
+prompt and working directory, without adding terminal history or output.
+Use `/session status` to see the ID, or `/session new` to detach without
+deleting the conversation. Use `agy conversations list` for the history.
+After closing cosh, run `cosh --resume <UUID>` or `agy --resume <UUID>`.
+Inside cosh, `/session resume <UUID>` selects a conversation for the next
+prompt. A failed resume does not retry as a new conversation.
+
+agy owns authentication, models, tools and persistence. cosh asks for a
+one-time decision on supported ACP permission requests. It cannot gate
+operations that agy performs without requesting permission. Core's
+session picker, compaction and automatic failure analysis do not apply.
+
+Explicit Shell adapter settings such as `COSH_SHELL_ADAPTER` and
+`[shell].adapter_default` take precedence. For one Shell, use
+`COSH_SHELL_ADAPTER=agy cosh` after discovery. Run `cosh agent use auto`
+and reopen cosh to clear the shared preference.
+
 ## Resume a session
+
+The following commands and recovery rules describe the cosh-core adapter.
 
 Open the picker or select a known session UUID:
 

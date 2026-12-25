@@ -560,6 +560,15 @@ pub(crate) fn start_agent_for_block<W: Write>(
     if state.personalization.ai_disabled {
         return Ok(());
     }
+    if matches!(adapter, AdapterInstance::Agy(_)) {
+        if options.trigger == FailedCommandAnalysisTrigger::UserConfirmed {
+            writeln!(
+                output,
+                "agy: send the error in your prompt. Shell output is not shared automatically."
+            )?;
+        }
+        return Ok(());
+    }
     let should_start = match options.trigger {
         FailedCommandAnalysisTrigger::Auto => true,
         FailedCommandAnalysisTrigger::UserConfirmed => can_user_confirm_failure_analysis(block),

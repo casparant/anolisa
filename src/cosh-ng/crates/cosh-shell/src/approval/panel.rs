@@ -31,6 +31,15 @@ pub(crate) fn approval_action_set_for(
     if request.kind == ApprovalRequestKind::TurnExtension {
         return ApprovalActionSet::TurnExtension;
     }
+    if request.subject == "agy"
+        && request
+            .request_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("agy-"))
+    {
+        // ACP exposes one decision for this tool call only.
+        return ApprovalActionSet::StandardHighRisk;
+    }
     if request.subject.starts_with("HOOK:") {
         return ApprovalActionSet::Hook;
     }

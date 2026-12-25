@@ -12,6 +12,8 @@ use wait_timeout::ChildExt;
 mod activity;
 #[path = "raw_cli/agent_input.rs"]
 mod agent_input;
+#[path = "raw_cli/agy.rs"]
+mod agy;
 #[path = "raw_cli/animation.rs"]
 mod animation;
 #[path = "raw_cli/approval.rs"]

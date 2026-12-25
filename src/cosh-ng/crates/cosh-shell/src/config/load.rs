@@ -12,6 +12,11 @@ use crate::types::CoshApprovalMode;
 pub fn load_config() -> CoshConfig {
     let mut config = CoshConfig::default();
 
+    // Explicit shell configuration and environment overrides still win.
+    if registered_agy().is_some_and(|entry| entry.selected) {
+        config.adapter_default = "agy".into();
+    }
+
     if let Some(path) = config_read_file_path() {
         load_config_file_into(&path, &mut config);
     }
@@ -23,6 +28,57 @@ pub fn load_config() -> CoshConfig {
 
     apply_env_overrides(&mut config);
     config
+}
+
+pub(crate) struct AgyRegistration {
+    pub(crate) selected: bool,
+    pub(crate) program: Option<String>,
+}
+
+pub(crate) fn registered_agy() -> Option<AgyRegistration> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = copilot_shell_cosh_dir()?;
+    let meta = dir.symlink_metadata().ok()?;
+    if !dir.is_absolute()
+        || !meta.is_dir()
+        || meta.uid() != nix::unistd::Uid::effective().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW)
+        .open(dir.join("harnesses.toml"))
+        .ok()?;
+    super::private_state::validate_metadata(&file.metadata().ok()?, false).ok()?;
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text).ok()?;
+    if text.len() > 65536 {
+        return None;
+    }
+    let registry: toml::Table = toml::from_str(&text).ok()?;
+    if registry.get("version")?.as_integer()? != 1 {
+        return None;
+    }
+    let program = registry
+        .get("programs")
+        .and_then(|programs| programs.get("agy"))
+        .and_then(toml::Value::as_str)
+        .filter(|value| {
+            let path = Path::new(value);
+            path.is_absolute()
+                && path.file_name() == Some("agy".as_ref())
+                && path
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        })
+        .map(str::to_owned);
+    Some(AgyRegistration {
+        selected: registry.get("default").and_then(toml::Value::as_str) == Some("agy"),
+        program,
+    })
 }
 
 pub(crate) fn load_guidance_config() -> CoshConfig {

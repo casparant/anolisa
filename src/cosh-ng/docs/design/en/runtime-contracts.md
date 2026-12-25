@@ -6,8 +6,9 @@ This document describes the implemented cosh-shell and cosh-core runtime
 contracts. It covers provider process ownership, control protocol negotiation,
 approval and tool naming, and the explicit one-shot Agent Composer.
 
-ACP clients and the durable Task Execution Plane are separate designs and do
-not use these implementation paths yet.
+The Shell's agy adapter uses ACP over a per-turn subprocess. It keeps the
+provider UUID after a successful turn, then requests resume or load on the
+next connection. The durable Task Execution Plane is separate.
 
 ## Goals
 

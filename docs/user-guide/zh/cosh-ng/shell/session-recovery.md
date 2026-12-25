@@ -4,7 +4,31 @@
 
 使用cosh-core适配器时，`cosh`可以恢复当前工作空间保存的Agent对话。恢复会还原模型可用的消息，不会还原终端进程、旧终端输出、审批卡片或其他临时UI状态。
 
+## 使用 agy 原生会话
+
+先登录支持 `agy acp --stdio` 的 Antigravity CLI。在 PATH 能找到两个程序的终端里运行
+
+```bash
+cosh agent discover --default agy
+cosh
+```
+
+新开的增强型 Shell 在收到第一条自然语言请求时创建 agy 原生会话，普通 Shell 命令不会创建会话。
+后续请求沿用同一个 UUID。适配器发送用户提示词和工作目录，不会自动附加终端历史或输出。
+用 `/session status` 查看 ID，`/session new` 解除关联并保留旧会话。
+用 `agy conversations list` 查看历史记录。退出后用 `cosh --resume <UUID>` 或 `agy --resume <UUID>` 继续。
+在 cosh 中也可用 `/session resume <UUID>` 为下一轮选择会话。恢复失败时不会改用新会话重试。
+
+认证、模型、工具和会话存储由 agy 管理。对支持的 ACP 授权请求，cosh 会询问是否允许本次操作。
+如果 agy 未发出权限请求，cosh 无法拦截该操作。Core 的会话选择器、上下文压缩和自动失败分析不适用于此模式。
+
+`COSH_SHELL_ADAPTER` 和 `[shell].adapter_default` 等显式 Shell 设置优先。
+探测后用 `COSH_SHELL_ADAPTER=agy cosh` 可以只为本次 Shell 选择 agy。
+运行 `cosh agent use auto` 并重新打开 cosh 可清除共享偏好。
+
 ## 恢复会话
+
+以下命令和恢复规则适用于 cosh-core 适配器。
 
 打开选择器或直接选择已知的会话UUID：
 

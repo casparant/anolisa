@@ -200,7 +200,9 @@ cosh agent list
 
 安装或移动 CLI 后，运行 `cosh agent discover` 刷新清单，仍然可用的默认项会保留。
 `cosh agent use codex` 选择已登记的程序，`cosh agent use auto` 清除默认项。脚本可以加 `--output jsonl` 读取结果。
-该偏好供支持此清单的 Deck 等客户端使用，不会切换交互式 Shell 的运行时、模型 Provider 或托管 Task 的配置。
+选中 `agy` 后，新开的增强型 Shell 可以[委托 agy 处理对话](shell/session-recovery.md)。
+其他外部 CLI 仍供兼容该清单的 Deck 等客户端使用，选中它们不会让 Shell 委托它们处理对话。
+探测不改变 Core 的模型 Provider 或托管 Task 的配置。
 
 ### 从源码构建快速启动托管 Task
 

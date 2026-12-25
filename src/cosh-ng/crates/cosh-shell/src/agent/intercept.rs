@@ -114,6 +114,15 @@ pub(crate) fn render_intercept_agent_guidance<W: Write>(
             ),
         };
         if let Some(mut request) = request {
+            // A relay intercept can omit cwd. Capture the PTY prompt before queueing.
+            if matches!(adapter, AdapterInstance::Agy(_))
+                && request.command_block.cwd == "<unknown>"
+            {
+                if let Some(cwd) = &state.shell_prompt_cwd {
+                    request.command_block.cwd.clone_from(cwd);
+                    request.command_block.end_cwd.clone_from(cwd);
+                }
+            }
             if let Some(submission) = state.pending_agent_composer_submission.take() {
                 if request.user_input.as_deref() == Some(submission.text.trim()) {
                     if let Some(cwd) = submission.workspace_cwd.as_deref() {

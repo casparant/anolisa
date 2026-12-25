@@ -174,7 +174,7 @@ fn agent_composer_context(
             .registry_query("skills", "list", serde_json::Value::Null)
             .map(|data| completion_skill_names(&data))
             .unwrap_or_default(),
-        AdapterInstance::Fake(_) => Vec::new(),
+        AdapterInstance::Fake(_) | AdapterInstance::Agy(_) => Vec::new(),
         _ => return None,
     };
     let workspace_cwd = shell_cwd

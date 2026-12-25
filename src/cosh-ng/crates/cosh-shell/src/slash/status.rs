@@ -304,6 +304,12 @@ pub(super) fn runtime_identity(adapter: &AdapterInstance, state: &InlineState) -
             model: observed_model.or_else(|| Some(claude.model.clone())),
             provider_details_available: true,
         },
+        AdapterInstance::Agy(_) => RuntimeIdentity {
+            provider_id: Some("agy".into()),
+            provider_type: Some("Antigravity (ACP)".into()),
+            model: observed_model,
+            provider_details_available: true,
+        },
         AdapterInstance::QwenCli(_) => RuntimeIdentity {
             provider_id: Some("co".to_string()),
             provider_type: Some("Qwen CLI".to_string()),

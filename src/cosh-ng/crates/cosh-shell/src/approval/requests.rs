@@ -248,7 +248,15 @@ fn approval_request_from_event(
             }
             let input_str = serde_json::to_string(tool_input).unwrap_or_default();
             let presentation = presentation_for_tool(tool_name, &input_str);
-            let (label, preview) = approval_tool_label_preview(&presentation);
+            let (label, preview) = if tool_name == "agy" && request_id.starts_with("agy-") {
+                // Retain the structured details for the expanded approval panel.
+                (
+                    "agy".to_string(),
+                    crate::evidence::redact_sensitive_text(&input_str).0,
+                )
+            } else {
+                approval_tool_label_preview(&presentation)
+            };
             let assessment = provider_tool_permission_assessment(tool_name, tool_input);
             let risk = assessment
                 .as_ref()

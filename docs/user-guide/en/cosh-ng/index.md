@@ -216,9 +216,10 @@ Run `cosh agent discover` again after installing or moving a CLI. This
 replaces the list and retains the preference if still available.
 `cosh agent use codex` selects a registered executable. `cosh agent use auto`
 clears the preference. Add `--output jsonl` to inspect the registry in scripts.
-The preference applies to clients that read the registry, including compatible
-Deck builds. It does not change the interactive Shell runtime, the model
-provider, or the managed Task profile.
+With `agy` selected, a new enhanced Shell can [delegate prompts to agy](shell/session-recovery.md).
+Other registered external CLIs remain available to compatible clients such
+as Deck. Selecting them does not delegate Shell turns to them. Discovery
+leaves the Core model provider and managed Task profile unchanged.
 
 ### Start managed Tasks from a source build
 

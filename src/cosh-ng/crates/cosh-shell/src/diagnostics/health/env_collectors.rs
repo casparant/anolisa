@@ -169,6 +169,7 @@ fn env_credentials_present(kind: crate::adapter::AdapterKind, provider_type: &st
             _ => env_non_empty("DASHSCOPE_API_KEY") || env_non_empty("OPENAI_API_KEY"),
         },
         AdapterKind::ClaudeCode => env_non_empty("ANTHROPIC_API_KEY"),
+        AdapterKind::Agy => false,
         AdapterKind::QwenCli => env_non_empty("DASHSCOPE_API_KEY"),
     }
 }
@@ -203,6 +204,7 @@ fn config_credentials_present(
             "mock" => true,
             _ => field("api_key").is_some_and(config_value_present),
         },
+        AdapterKind::Agy => false,
         AdapterKind::ClaudeCode | AdapterKind::QwenCli => {
             field("api_key").is_some_and(config_value_present)
         }
@@ -255,16 +257,21 @@ fn collect_provider(
     sample: &OnceCell<EnvironmentConfigSample>,
 ) {
     let adapter = config.adapter_default.trim();
+    builder.add_fact(
+        HealthFactCategory::Provider,
+        "provider.adapter",
+        HealthFactValue::String(adapter.to_string()),
+        None,
+        HealthFactSource::Derived,
+        elapsed_ms,
+    );
+    // The executable tells us nothing about the user's agy login.
+    if adapter == "agy" {
+        builder.add_check_done("provider");
+        return;
+    }
     let has_credentials = provider_credentials_from_sample(adapter, sample);
     builder
-        .add_fact(
-            HealthFactCategory::Provider,
-            "provider.adapter",
-            HealthFactValue::String(adapter.to_string()),
-            None,
-            HealthFactSource::Derived,
-            elapsed_ms,
-        )
         .add_fact(
             HealthFactCategory::Provider,
             "provider.credentials_present",

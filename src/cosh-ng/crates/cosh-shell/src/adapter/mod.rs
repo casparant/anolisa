@@ -7,6 +7,7 @@ use crate::types::{AgentEvent, AgentRequest};
 
 const QUESTION_ANSWER_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
+mod agy;
 mod claude;
 mod claude_stream;
 mod claude_stream_extract;
@@ -360,6 +361,7 @@ impl AgentRunHandle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterKind {
+    Agy,
     Fake,
     ClaudeCode,
     QwenCli,
@@ -369,6 +371,7 @@ pub enum AdapterKind {
 impl AdapterKind {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "agy" => Some(Self::Agy),
             "fake" => Some(Self::Fake),
             "claude" | "claude-code" => Some(Self::ClaudeCode),
             "co" | "qwen" | "qwen-cli" => Some(Self::QwenCli),
@@ -380,6 +383,7 @@ impl AdapterKind {
 
 #[derive(Debug, Clone)]
 pub enum AdapterInstance {
+    Agy(agy::AgyAdapter),
     Fake(FakeAgentAdapter),
     ClaudeCode(ClaudeCodeAdapter),
     QwenCli(QwenCliAdapter),
@@ -389,6 +393,7 @@ pub enum AdapterInstance {
 impl AgentAdapter for AdapterInstance {
     fn name(&self) -> &'static str {
         match self {
+            Self::Agy(adapter) => adapter.name(),
             Self::Fake(adapter) => adapter.name(),
             Self::ClaudeCode(adapter) => adapter.name(),
             Self::QwenCli(adapter) => adapter.name(),
@@ -398,6 +403,7 @@ impl AgentAdapter for AdapterInstance {
 
     fn capabilities(&self) -> AgentBackendCapabilities {
         match self {
+            Self::Agy(adapter) => adapter.capabilities(),
             Self::Fake(adapter) => adapter.capabilities(),
             Self::ClaudeCode(adapter) => adapter.capabilities(),
             Self::QwenCli(adapter) => adapter.capabilities(),
@@ -407,6 +413,7 @@ impl AgentAdapter for AdapterInstance {
 
     fn run(&self, request: &AgentRequest) -> Result<Vec<AgentEvent>, AdapterError> {
         match self {
+            Self::Agy(adapter) => adapter.run(request),
             Self::Fake(adapter) => adapter.run(request),
             Self::ClaudeCode(adapter) => adapter.run(request),
             Self::QwenCli(adapter) => adapter.run(request),
@@ -420,6 +427,7 @@ impl AgentAdapter for AdapterInstance {
         sink: &mut dyn FnMut(AgentEvent) -> Result<(), AdapterError>,
     ) -> Result<(), AdapterError> {
         match self {
+            Self::Agy(adapter) => adapter.run_stream(request, sink),
             Self::Fake(adapter) => adapter.run_stream(request, sink),
             Self::ClaudeCode(adapter) => adapter.run_stream(request, sink),
             Self::QwenCli(adapter) => adapter.run_stream(request, sink),
@@ -435,6 +443,7 @@ impl AdapterInstance {
         mode: crate::types::CoshApprovalMode,
     ) -> AgentRunHandle {
         match self {
+            Self::Agy(adapter) => adapter.start_cancellable(request),
             Self::ClaudeCode(adapter) => adapter.start_cancellable(request, mode),
             Self::QwenCli(adapter) => adapter.start_cancellable(request, mode),
             Self::CoshCore(adapter) => adapter.start_cancellable(request, mode),
@@ -444,6 +453,7 @@ impl AdapterInstance {
 
     pub fn committed_session_id(&self) -> Option<String> {
         match self {
+            Self::Agy(adapter) => adapter.committed_id(),
             Self::ClaudeCode(adapter) => adapter.session_id.lock().ok().and_then(|id| id.clone()),
             Self::QwenCli(adapter) => adapter.session_id.lock().ok().and_then(|id| id.clone()),
             Self::CoshCore(adapter) => adapter.committed_session_id(),
@@ -456,6 +466,7 @@ impl AdapterInstance {
     /// rewriting any persisted session.
     pub(crate) fn start_fresh_session(&self) -> FreshSessionOutcome {
         match self {
+            Self::Agy(adapter) => adapter.start_fresh_session(),
             Self::ClaudeCode(adapter) => adapter.start_fresh_session(),
             Self::QwenCli(adapter) => adapter.start_fresh_session(),
             Self::CoshCore(adapter) => adapter.start_fresh_session(),
@@ -467,6 +478,7 @@ impl AdapterInstance {
 
     pub fn provider_invocation(&self) -> Option<String> {
         match self {
+            Self::Agy(adapter) => adapter.program.clone(),
             Self::ClaudeCode(adapter) => Some(adapter.program.clone()),
             Self::QwenCli(adapter) => Some(adapter.program.clone()),
             Self::CoshCore(adapter) => Some(adapter.program.clone()),
@@ -519,6 +531,7 @@ pub(super) fn commit_provider_session_if_completed(
 
 pub fn adapter_for_kind(kind: AdapterKind) -> AdapterInstance {
     match kind {
+        AdapterKind::Agy => AdapterInstance::Agy(agy::AgyAdapter::default()),
         AdapterKind::Fake => AdapterInstance::Fake(FakeAgentAdapter),
         AdapterKind::ClaudeCode => AdapterInstance::ClaudeCode(ClaudeCodeAdapter::default()),
         AdapterKind::QwenCli => AdapterInstance::QwenCli(QwenCliAdapter::default()),

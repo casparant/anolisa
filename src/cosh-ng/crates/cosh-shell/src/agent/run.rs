@@ -67,6 +67,8 @@ pub(crate) enum AgentStartDisposition {
     /// Rejected because a background compaction is rewriting the transcript.
     /// The request did not run and was not queued.
     SuppressedByCompaction,
+    /// Delegated conversations only accept explicit user turns.
+    SuppressedByAdapter,
     /// Rejected because the pending-request queue is at capacity. The request
     /// did not run and was not queued; the caller must surface this to the
     /// user rather than dropping it silently.
@@ -358,6 +360,10 @@ fn accept_agent_run_with_queue_policy(
     selectable_after_event_index: Option<usize>,
     before_held_text: bool,
 ) -> AgentStartDisposition {
+    if matches!(adapter, AdapterInstance::Agy(_)) && intent == AgentStartIntent::InternalBestEffort
+    {
+        return AgentStartDisposition::SuppressedByAdapter;
+    }
     // Central compaction gate. Every start path funnels through here: the
     // natural-language intercept, auto failure analysis, hook consultation,
     // evidence continuations, recovery/handoff fallbacks, question answers,

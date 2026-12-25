@@ -2,6 +2,7 @@ mod command;
 mod compact;
 mod fresh;
 mod panel;
+mod selection;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use self::panel::{
     render_usage, session_all_workspaces_list_lines, session_card_action_from_event,
     session_list_lines, session_management_idle, workspace_scope, SessionCardAction,
 };
+use self::selection::{select_session, select_session_in_scope};
 pub(crate) use self::state::{
     RuntimeSessionPanel, RuntimeSessionPanelPhase, SessionControlState, SessionLaunchRequest,
 };
@@ -450,7 +452,11 @@ fn render_session_status<W: Write>(
                 adapter
                     .committed_session_id()
                     .unwrap_or_else(|| "<none>".to_string()),
-                "<none>".to_string(),
+                match adapter {
+                    AdapterInstance::Agy(agy) => agy.selected_id(),
+                    _ => None,
+                }
+                .unwrap_or_else(|| "<none>".to_string()),
                 SessionRecoveryState::None,
                 None,
             ),
@@ -499,48 +505,6 @@ fn render_session_status<W: Write>(
         body,
         None,
     )
-}
-
-fn select_session<W: Write>(
-    session_id: &str,
-    blocks: &[CommandBlock],
-    adapter: &AdapterInstance,
-    state: &mut InlineState,
-    output: &mut W,
-) -> std::io::Result<()> {
-    select_session_in_scope(&workspace_scope(blocks), session_id, adapter, state, output)
-}
-
-fn select_session_in_scope<W: Write>(
-    workspace: &str,
-    session_id: &str,
-    adapter: &AdapterInstance,
-    state: &mut InlineState,
-    output: &mut W,
-) -> std::io::Result<()> {
-    if !session_management_idle(state) {
-        return render_notice_panel(
-            output,
-            state.i18n().t(MessageId::SessionErrorTitle),
-            vec![state.i18n().t(MessageId::SessionBusyBody).to_string()],
-            None,
-        );
-    }
-    let Some(core) = core_adapter(adapter) else {
-        return render_unavailable(state, output);
-    };
-    match core.select_session(workspace, session_id) {
-        Ok(summary) => render_notice_panel(
-            output,
-            state.i18n().t(MessageId::SessionSelectedTitle),
-            vec![state.i18n().format(
-                MessageId::SessionSelectedBody,
-                &[("id", &summary.session_id)],
-            )],
-            Some(state.i18n().t(MessageId::SessionEvidenceNotRestoredBody)),
-        ),
-        Err(error) => render_session_error(state, output, &error),
-    }
 }
 
 fn begin_explicit_clear<W: Write>(
