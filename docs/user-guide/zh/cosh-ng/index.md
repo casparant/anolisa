@@ -185,6 +185,23 @@ permission effect 前的持久 barrier。`/task` 只列出持久归属于该 Tas
 Gateway binary；此时请替换为 `cosh-gateway doctor`、`cosh-gateway run` 或
 `cosh-gateway task`，其余参数保持不变。
 
+### 在终端为桌面客户端设置默认 Harness
+
+如果 `cosh agent --help` 列出了 `discover`，请在能从 PATH 找到 Agent CLI 的终端里执行以下命令。源码构建可将 `cosh agent` 换成 `cosh-gateway`。
+
+```bash
+cosh agent discover --default agy
+cosh agent list
+```
+
+探测只检查 PATH 绝对目录里的 `cosh-core`、`agy`、`codex`、`grok`、`claude-code-acp`、`opencode`、`gemini` 和 `goose` 可执行文件，不会启动 Agent 或检查凭据。
+命令只把格式版本、可执行文件路径和可选的默认项写入 `~/.copilot-shell/cosh/harnesses.toml`。
+如果设置了绝对路径 `COSH_HOME`，则写入 `$COSH_HOME/cosh/harnesses.toml`，两个客户端需要使用相同的根目录。
+
+安装或移动 CLI 后，运行 `cosh agent discover` 刷新清单，仍然可用的默认项会保留。
+`cosh agent use codex` 选择已登记的程序，`cosh agent use auto` 清除默认项。脚本可以加 `--output jsonl` 读取结果。
+该偏好供支持此清单的 Deck 等客户端使用，不会切换交互式 Shell 的运行时、模型 Provider 或托管 Task 的配置。
+
 ### 从源码构建快速启动托管 Task
 
 在使用 systemd 的 Linux 上，贡献者和测试者可以从 cosh-ng 源码根目录准备独立的
