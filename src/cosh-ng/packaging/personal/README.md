@@ -52,6 +52,32 @@ cosh --version
 cosh agent list
 ```
 
+## Build locally on macOS
+
+If macOS blocks an unnotarized archive, use a checkout of the personal
+branch, Rust, Xcode command line tools and Python 3.11 or later. From the
+repository root, build the CLI and the current personal revision:
+
+```bash
+(cd distribution/anolisa && cargo build --release --locked -p anolisa-cli --bin anolisa \
+    --target-dir "$HOME/.local/opt/anolisa-personal/target")
+mkdir -p "$HOME/.local/bin"
+ln -s "$HOME/.local/opt/anolisa-personal/target/release/anolisa" "$HOME/.local/bin/anolisa"
+export PATH="$HOME/.local/bin:$PATH"
+python3 src/cosh-ng/packaging/personal/package.py --revision 2 --local-source \
+    --output "$HOME/.local/opt/anolisa-personal/source"
+echo "file://$HOME/.local/opt/anolisa-personal/source/v1"
+```
+
+Use the printed absolute URL for `cosh-ng` in `[raw_sources]` instead of
+the GitHub URL. Install with `anolisa install cosh-ng`. For each new
+revision, build from its matching source with the new revision number
+before running `anolisa update cosh-ng`. This private index only offers
+locally built versions. Keep the Cargo outputs under
+`~/.local/lib/anolisa/libexec/builds/cosh-ng` for offline rollback.
+ANOLISA owns the launcher, runtime symlinks and resource configuration.
+Uninstalling the component leaves the local builds available.
+
 ## Manage versions
 
 Choose the command for the desired operation. A rollback without a pin

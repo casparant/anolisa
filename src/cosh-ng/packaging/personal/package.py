@@ -22,7 +22,27 @@ def sha256(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def pack(stage, destination, version, system, arch):
+def use_local_build(stage, text, version):
+    """Reference the user's Cargo outputs through ANOLISA-owned symlinks."""
+    runtime = f"{{libexecdir}}/builds/cosh-ng/{version}/target/release"
+    files = tomllib.loads(text)["component"]["layout"]["files"]
+    targets = {entry["source"]: entry["target"] for entry in files}
+    for name in ("cosh-cli", "cosh-core", "cosh-shell", "cosh-gateway"):
+        source = f"bin/{name}" if name == "cosh-cli" else f"libexec/anolisa/cosh-ng/{name}"
+        original = (f'source = "{source}"\ntarget = "{targets[source]}"\n'
+                    'mode = "0755"\ntype = "executable"')
+        if original not in text:
+            raise ValueError(f"unexpected executable layout for {name}")
+        replacement = (f'source = "{runtime}/{name}"\ntarget = "{targets[source]}"\n'
+                       'type = "symlink"')
+        text = text.replace(original, replacement, 1)
+        (stage / source).unlink()
+    # The core resolves resources next to its canonical executable path.
+    return text.replace('target = "{libexecdir}/cosh-ng/resources.conf"',
+                        f'target = "{runtime}/resources.conf"')
+
+
+def pack(stage, destination, version, system, arch, local=False):
     manifest = stage / ".anolisa/component.toml"
     text = manifest.read_text()
     upstream = tomllib.loads(text)["component"]["version"]
@@ -36,6 +56,8 @@ def pack(stage, destination, version, system, arch):
         text = text.replace("timeout_secs = 5\n", "timeout_secs = 30\n")
     if tomllib.loads(text)["component"]["layout"]["modes"] != ["user"]:
         raise ValueError("personal builds must use the user layout")
+    if local:
+        text = use_local_build(stage, text, version)
     manifest.write_text(text)
     launcher = stage / "bin/cosh"
     header, body = launcher.read_text().split("\n", 1)
@@ -54,21 +76,31 @@ def pack(stage, destination, version, system, arch):
     print(archive)
 
 
-def build(revision, destination):
+def build(revision, destination, local):
     if revision < 1:
         raise ValueError("expected a positive personal revision")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     system = {"Darwin": "macos", "Linux": "linux"}[platform.system()]
     arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
-    subprocess.run(["cargo", "build", "--release", "--workspace", "--locked"], cwd=ROOT, check=True)
-    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+    version = f"{version}-caspar.{revision}"
+    target = ROOT / "target"
+    if local:
+        target = Path.home() / ".local/lib/anolisa/libexec/builds/cosh-ng" / version / "target"
+        if (target / "release/resources.conf").exists() or (
+                destination / f"cosh-ng-{version}-{system}-{arch}.tar.gz").exists():
+            raise ValueError("choose a new revision instead of replacing a local build")
+    subprocess.run(["cargo", "build", "--release", "--workspace", "--locked",
+                    "--target-dir", str(target)], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(dir=target) as tmp:
         subprocess.run(["bash", "packaging/raw/package.sh", "stage"], cwd=ROOT,
-                       env=dict(os.environ, DESTDIR=tmp, BIN_DIR=str(ROOT / "target/release")),
+                       env=dict(os.environ, DESTDIR=tmp, BIN_DIR=str(target / "release")),
                        check=True)
-        pack(Path(tmp), destination, f"{version}-caspar.{revision}", system, arch)
+        pack(Path(tmp), destination, version, system, arch, local)
+    if local:
+        index(destination, destination / "v1", None, rebuild=True)
 
 
-def index(directory, root, release):
+def index(directory, root, release, rebuild=False):
     root.mkdir(parents=True, exist_ok=True)
     target_list = ", ".join(f'{{ os = "{os_name}", arch = "{arch}" }}' for os_name, arch in TARGETS)
     (root / "components-v2.toml").write_text(
@@ -76,7 +108,7 @@ def index(directory, root, release):
         + f"targets = [{target_list}]\n"
     )
     path = root / "index-v2.toml"
-    text = path.read_text() if path.exists() else 'schema_version = 1\npublisher = "casparant"\n'
+    text = path.read_text() if path.exists() and not rebuild else 'schema_version = 1\npublisher = "casparant"\n'
     seen = {(row["version"], row["os"], row["arch"]) for row in tomllib.loads(text).get("entries", [])}
     for archive in sorted(directory.glob("cosh-ng-*.tar.gz")):
         match = PATTERN.fullmatch(archive.name)
@@ -88,6 +120,8 @@ def index(directory, root, release):
         with tarfile.open(archive) as package:
             manifest = tomllib.loads(package.extractfile(".anolisa/component.toml").read().decode())
         component = manifest["component"]
+        if release and any(row.get("type") == "symlink" for row in component["layout"]["files"]):
+            raise ValueError("local source builds cannot be published")
         if (component["version"] != version or component["name"] != "cosh-ng"
                 or system not in component["platform"]["os"] or arch not in component["platform"]["arch"]):
             raise ValueError("artifact name does not match the embedded manifest")
@@ -116,8 +150,12 @@ if __name__ == "__main__":
     action.add_argument("--revision", type=int)
     action.add_argument("--index", type=Path)
     parser.add_argument("--release")
+    parser.add_argument("--local-source", action="store_true",
+                        help="Build a private user repository referencing local Cargo outputs")
     args = parser.parse_args()
+    if args.local_source and (args.index or args.release):
+        parser.error("--local-source requires --revision and a private output directory")
     if args.index:
         index(args.output, args.index, args.release)
     else:
-        build(args.revision, args.output)
+        build(args.revision, args.output, args.local_source)

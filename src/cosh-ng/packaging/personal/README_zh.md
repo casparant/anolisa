@@ -43,6 +43,23 @@ cosh --version
 cosh agent list
 ```
 
+## macOS 本地编译
+
+如果 macOS 拦截未公证的二进制程序，可以从个人分支的源码编译。需要 Rust、Xcode 命令行工具和 Python 3.11 或更新版本。在仓库根目录执行以下命令。
+
+```bash
+(cd distribution/anolisa && cargo build --release --locked -p anolisa-cli --bin anolisa \
+    --target-dir "$HOME/.local/opt/anolisa-personal/target")
+mkdir -p "$HOME/.local/bin"
+ln -s "$HOME/.local/opt/anolisa-personal/target/release/anolisa" "$HOME/.local/bin/anolisa"
+export PATH="$HOME/.local/bin:$PATH"
+python3 src/cosh-ng/packaging/personal/package.py --revision 2 --local-source \
+    --output "$HOME/.local/opt/anolisa-personal/source"
+echo "file://$HOME/.local/opt/anolisa-personal/source/v1"
+```
+
+把 `[raw_sources]` 下 `cosh-ng` 的值设为上面打印的绝对地址，再运行 `anolisa install cosh-ng`。本地源只提供本机编译的版本。以后先从新版源码用对应的修订号构建，再运行 `anolisa update cosh-ng`。保留 `~/.local/lib/anolisa/libexec/builds/cosh-ng` 下的编译产物，就可以离线回滚。ANOLISA 管理启动脚本、运行时链接和资源配置，卸载时保留本地编译产物。
+
 ## 版本管理
 
 按需选择一条命令。回滚默认选择低于当前版本的最高兼容版本，需要能访问索引和安装包。回滚只替换组件文件，保留会话和 Harness 设置。
