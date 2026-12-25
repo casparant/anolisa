@@ -1,2 +1,98 @@
 schema_version = 1
 publisher = "casparant"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.1"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.1-linux-aarch64.tar.gz"
+os = "linux"
+arch = "aarch64"
+install_modes = ["user"]
+sha256 = "cf4718018f7c2caa0a4694e8bc1735dfe819ac96e9ddd896025050439ad3f50b"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.1"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.1-linux-x86_64.tar.gz"
+os = "linux"
+arch = "x86_64"
+install_modes = ["user"]
+sha256 = "12ca45a9d88d5b53c3bab4f2d0a73c9e18782af1c321d10c8212f0b2403fa4c9"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.1"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.1-macos-aarch64.tar.gz"
+os = "macos"
+arch = "aarch64"
+install_modes = ["user"]
+sha256 = "73168aef20a989dbd5d20a13780794697f4a9a78e94755bd8450f6973b01a1a0"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.1"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.1-macos-x86_64.tar.gz"
+os = "macos"
+arch = "x86_64"
+install_modes = ["user"]
+sha256 = "d825b291df48413f59888615b13d2ce3a21dff29068e34abfd486d7aa2badca1"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.2"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.2-linux-aarch64.tar.gz"
+os = "linux"
+arch = "aarch64"
+install_modes = ["user"]
+sha256 = "d3e68fad99645e282574e4c71436020380ce0b416cd2789c20ad459c10b9e993"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.2"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.2-linux-x86_64.tar.gz"
+os = "linux"
+arch = "x86_64"
+install_modes = ["user"]
+sha256 = "2b7a275a8b20d4e791e885c5d9325faccedd0f299c7bb9e7893b8b04188027e5"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.2"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.2-macos-aarch64.tar.gz"
+os = "macos"
+arch = "aarch64"
+install_modes = ["user"]
+sha256 = "0186a1def5b42fd7c5b409fd2731231a5cabbe5109a180397cd0c4147e2b74ee"
+
+[[entries]]
+component = "cosh-ng"
+version = "0.31.0-caspar.2"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "https://github.com/casparant/anolisa/releases/download/cosh-caspar-v0.31.0-2/cosh-ng-0.31.0-caspar.2-macos-x86_64.tar.gz"
+os = "macos"
+arch = "x86_64"
+install_modes = ["user"]
+sha256 = "3a567a00f641eff0e49fca7603b8bb232e893a0dad01bc83436ce9c87715f397"
