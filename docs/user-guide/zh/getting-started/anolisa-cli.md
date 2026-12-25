@@ -4,6 +4,10 @@
 维护按 scope 隔离的安装记录、将 RPM transaction 委托给 native package
 manager，并诊断或修复状态漂移。
 
+个人分支支持按组件指定 raw 源，用 `anolisa rollback <组件> [--to 版本]` 回滚。
+请按[个人版安装说明](../../../../src/cosh-ng/packaging/personal/README_zh.md)安装配套的 CLI。
+下方上游安装方式不包含这些扩展。
+
 ---
 
 ## 安装

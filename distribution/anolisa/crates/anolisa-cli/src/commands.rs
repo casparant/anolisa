@@ -99,6 +99,8 @@ pub enum ComponentCommands {
     Restart(tier1::restart::RestartArgs),
     /// Update a component (`update <component>`), the CLI binary (`self`), or everything (`all`)
     Update(tier1::update::UpdateArgs),
+    /// Restore an earlier published raw component version
+    Rollback(tier1::update::RollbackArgs),
     /// Upgrade the RPM/system image to the target toolchain profile (system-only)
     Upgrade(tier1::upgrade::UpgradeArgs),
     /// Reconcile a component's ANOLISA state with rpmdb after manual RPM changes
@@ -234,6 +236,7 @@ pub fn dispatch(cli: Cli, ctx: &CliContext) -> Result<(), CliError> {
             ComponentCommands::Logs(args) => tier1::logs::handle(args, ctx),
             ComponentCommands::Restart(args) => tier1::restart::handle(args, ctx),
             ComponentCommands::Update(args) => tier1::update::handle(args, ctx),
+            ComponentCommands::Rollback(args) => tier1::update::rollback(args, ctx),
             ComponentCommands::Upgrade(args) => tier1::upgrade::handle(args, ctx),
             ComponentCommands::Repair(args) => tier1::repair::handle(args, ctx),
             ComponentCommands::Forget(args) => tier1::forget::handle(args, ctx),
@@ -475,6 +478,9 @@ fn command_policy(command: &Commands) -> CommandPolicy {
             }
             ComponentCommands::Update(_) => {
                 mode_scoped("update", DryRunPolicy::UnprivilegedPreview)
+            }
+            ComponentCommands::Rollback(_) => {
+                mode_scoped("rollback", DryRunPolicy::UnprivilegedPreview)
             }
             // `upgrade` is a system-only RPM image mutation: real execution
             // needs root. `--dry-run` waives only the root requirement, not the

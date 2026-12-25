@@ -4,6 +4,10 @@ The `anolisa` CLI is the unified lifecycle entry point for ANOLISA components.
 It resolves component sources, keeps scoped installation records, delegates RPM
 transactions to the native package manager, and diagnoses or repairs drift.
 
+On the personal fork, [install cosh-ng with the fork CLI](../../../../src/cosh-ng/packaging/personal/README.md).
+It adds per-component raw sources and `anolisa rollback <component> [--to VERSION]`.
+The upstream installation methods below do not provide these extensions.
+
 ---
 
 ## Installation

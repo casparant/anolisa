@@ -225,6 +225,9 @@ pub(crate) enum RepoConfigProvisionError {
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
     pub schema_version: u32,
+    /// Optional raw repository overrides keyed by canonical component name.
+    #[serde(default)]
+    pub raw_sources: BTreeMap<String, String>,
     /// Backend used when the CLI does not pass `--backend`.
     pub default_backend: String,
     #[serde(default)]
@@ -527,6 +530,9 @@ impl RepoConfig {
         }
         for (name, backend) in &self.backends {
             validate_base_url(name, &backend.base_url, backend.insecure)?;
+        }
+        for url in self.raw_sources.values() {
+            validate_base_url("raw", url, false)?;
         }
         Ok(())
     }

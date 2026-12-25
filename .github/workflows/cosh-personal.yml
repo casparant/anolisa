@@ -19,11 +19,11 @@ jobs:
       matrix:
         include:
           - runner: macos-15
-            target: macos-arm64
+            target: macos-aarch64
           - runner: macos-15-intel
             target: macos-x86_64
           - runner: ubuntu-24.04-arm
-            target: linux-arm64
+            target: linux-aarch64
           - runner: ubuntu-24.04
             target: linux-x86_64
     runs-on: ${{ matrix.runner }}
@@ -39,33 +39,43 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - name: Check version and host
-        env:
-          EXPECTED_TARGET: ${{ matrix.target }}
+      - name: Check release tag
         run: |
-          cd packaging/personal
-          python3 - <<'PY'
-          import os, pathlib, tomllib, coshctl
-          match = coshctl.TAG.fullmatch(os.environ["GITHUB_REF_NAME"])
-          version = tomllib.loads(pathlib.Path("../../Cargo.toml").read_text())["workspace"]["package"]["version"]
-          if not match or match[1] != version or not match[2].isdigit() or match[2].startswith("0"):
-              raise SystemExit("Tag must match the workspace version and a positive revision")
-          if coshctl.host() != os.environ["EXPECTED_TARGET"]:
-              raise SystemExit("Runner architecture mismatch")
-          PY
-          python3 -m unittest -v
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          revision="${GITHUB_REF_NAME##*-}"
+          [[ "$revision" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF_NAME" == "cosh-caspar-v$version-$revision" ]]
+          echo "VERSION=$version-caspar.$revision" >> "$GITHUB_ENV"
       - name: Install Linux prerequisites
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libssl-dev libdbus-1-dev
-      - name: Build and exercise the package
+      - name: Build the CLI and exercise a user installation
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          python3 packaging/personal/package.py "${GITHUB_REF_NAME##*-}" --output "$RUNNER_TEMP/personal"
-          export COSHCTL_PREFIX="$RUNNER_TEMP/smoke"
-          python3 "$RUNNER_TEMP/personal/coshctl" install --archive "$RUNNER_TEMP"/personal/*.tar.gz
-          "$COSHCTL_PREFIX/bin/cosh" --version
-          "$COSHCTL_PREFIX/bin/coshctl" status
+          out="$RUNNER_TEMP/personal"
+          python3 packaging/personal/package.py --revision "${GITHUB_REF_NAME##*-}" --output "$out"
+          test -s "$out/cosh-ng-$VERSION-$TARGET.tar.gz"
+          python3 packaging/personal/package.py --output "$out" --index "$RUNNER_TEMP/v1"
+          cd ../../distribution/anolisa
+          cargo build --release --locked -p anolisa-cli --bin anolisa
+          tar -czf "$out/anolisa-$TARGET.tar.gz" -C target/release anolisa
+          export HOME="$RUNNER_TEMP/smoke"
+          unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_DATA_HOME
+          mkdir -p "$HOME/.config/anolisa"
+          cp templates/repo.toml "$HOME/.config/anolisa/repo.toml"
+          printf '\n[raw_sources]\ncosh-ng = "file://%s/v1"\n' "$RUNNER_TEMP" >> "$HOME/.config/anolisa/repo.toml"
+          target/release/anolisa install cosh-ng
+          test "$("$HOME/.local/bin/cosh" --version)" = "cosh $VERSION"
+          "$HOME/.local/bin/cosh" agent list
+          target/release/anolisa doctor cosh-ng
+          target/release/anolisa update cosh-ng
+          if target/release/anolisa rollback cosh-ng; then
+            echo "Unexpected rollback without an earlier version"
+            exit 1
+          fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: personal-${{ matrix.target }}
@@ -80,8 +90,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: personal-*
@@ -91,15 +99,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp src/cosh-ng/packaging/personal/coshctl.py release/coshctl
-          cd release
           version="${GITHUB_REF_NAME#cosh-caspar-v}"
           version="${version%-*}-caspar.${version##*-}"
-          for target in macos-arm64 macos-x86_64 linux-arm64 linux-x86_64; do
-            test -s "cosh-ng-$version-$target.tar.gz"
+          for target in macos-aarch64 macos-x86_64 linux-aarch64 linux-x86_64; do
+            test -s "release/cosh-ng-$version-$target.tar.gz"
+            test -s "release/anolisa-$target.tar.gz"
           done
-          sha256sum coshctl *.tar.gz > SHA256SUMS
+          git fetch origin refs/heads/cosh-caspar-index
+          git worktree add --detach "$RUNNER_TEMP/index" FETCH_HEAD
+          python3 src/cosh-ng/packaging/personal/package.py --output release \
+            --index "$RUNNER_TEMP/index/v1" --release "$GITHUB_REF_NAME"
+          cd release
+          sha256sum *.tar.gz > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --prerelease --title "Personal cosh $version" \
-            --notes "Personal build from $GITHUB_SHA with agy delegation and /harness switching. Includes coshctl and SHA-256 checksums. macOS builds are not notarized. [Installation and rollback](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/src/cosh-ng/packaging/personal/README.md)." \
-            SHA256SUMS coshctl *.tar.gz
+            --notes "Includes the ANOLISA CLI and raw user packages. macOS builds are not notarized. [Installation and rollback](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/src/cosh-ng/packaging/personal/README.md)." \
+            SHA256SUMS *.tar.gz
+          cd "$RUNNER_TEMP/index"
+          git add v1
+          git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -m "chore(anolisa): publish cosh $version"
+          git push origin HEAD:refs/heads/cosh-caspar-index

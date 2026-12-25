@@ -2,46 +2,61 @@
 
 [English](README.md)
 
-这个渠道由 [casparant/anolisa](https://github.com/casparant/anolisa) 维护，支持 agy 原生会话和 `/harness` 热切换。上游版本号保持不变，个人版使用独立标签，例如 `cosh-caspar-v0.31.0-1`。
+用 [casparant/anolisa](https://github.com/casparant/anolisa) 的 ANOLISA CLI 管理 `cosh-ng` 组件，运行 `cosh` 进入终端。个人版支持 agy 原生会话和 `/harness` 热切换。
 
-## 安装
+## 安装到当前用户目录
 
-macOS 和 Linux 需要 Bash、curl 和 Python 3.9 或更新版本。请使用普通用户安装。核对个人预发布版的源码后，下载管理器和校验清单。
+个人分支的 CLI 支持按组件指定软件源和显式回滚。请用普通用户安装，先检查 `~/.local/bin`，备份已有的同名命令。macOS 二进制尚未公证。校验清单和安装包来自同一发布页，可用于检查下载是否完整。
 
 ```bash
-tag=cosh-caspar-v0.31.0-1
+tag=cosh-caspar-v0.31.0-2
 base="https://github.com/casparant/anolisa/releases/download/$tag"
-curl -fLO "$base/coshctl"
-curl -fLO "$base/SHA256SUMS"
-grep '  coshctl$' SHA256SUMS | shasum -a 256 -c -
-python3 coshctl install --version 0.31.0-caspar.1
+case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; esac
+case "$(uname -m)" in arm64|aarch64) arch=aarch64 ;; x86_64) arch=x86_64 ;; esac
+file="anolisa-$os-$arch.tar.gz"
+(
+  set -e
+  tmp=$(mktemp -d)
+  cd "$tmp"
+  curl -fLO "$base/$file"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v f="$file" '$2 == f' SHA256SUMS | shasum -a 256 -c -
+  mkdir -p "$HOME/.local/bin"
+  tar -xzf "$file" -C "$HOME/.local/bin" anolisa
+)
 export PATH="$HOME/.local/bin:$PATH"
-coshctl status
+anolisa rollback --help
+```
+
+首次使用可先运行 `anolisa list` 初始化配置。在 `~/.config/anolisa/repo.toml` 中保留原有的后端配置和默认的 raw 后端，追加以下内容。单次安装时指定的 `--repo` 优先。
+
+```toml
+[raw_sources]
+cosh-ng = "https://raw.githubusercontent.com/casparant/anolisa/cosh-caspar-index/v1"
+```
+
+```bash
+anolisa install cosh-ng
+anolisa status cosh-ng
+anolisa doctor cosh-ng
 cosh --version
+cosh agent list
 ```
 
-校验清单与安装包来自同一发行版，能发现损坏的下载文件，不能独立验证发布者身份。macOS 包未公证。若需本机构建，请安装 Rust stable 和系统开发工具，使用与发行版相同的干净源码。
+## 版本管理
+
+按需选择一条命令。回滚默认选择低于当前版本的最高兼容版本，需要能访问索引和安装包。回滚只替换组件文件，保留会话和 Harness 设置。
 
 ```bash
-git clone --depth 1 --branch "$tag" https://github.com/casparant/anolisa.git cosh-source
-python3 coshctl install --version 0.31.0-caspar.1 --source "$PWD/cosh-source"
+anolisa update cosh-ng
+anolisa --dry-run rollback cosh-ng
+anolisa rollback cosh-ng
+anolisa rollback cosh-ng --to 0.31.0-caspar.1
+anolisa uninstall cosh-ng
 ```
 
-源码模式在版本目录内编译四个 Rust 程序，从发行包安装启动脚本、管理器和静态资源。安装成功后可移除源码。
-
-## 升级与回滚
-
-```bash
-coshctl upgrade
-coshctl list
-coshctl rollback
-coshctl rollback 0.31.0-caspar.1
-```
-
-升级会从最近 100 个 GitHub 发行版中选择适配本机的最高个人版本。源码升级前先检出新标签，再运行 `coshctl upgrade --source /path/to/checkout`。离线时用 `--archive 文件路径` 替代 `--version 版本号`，确保同目录有匹配的 `SHA256SUMS`。修订号 0 仅用于本地回退。
-
-默认版本目录为 `~/.local/opt/cosh-caspar/versions`。管理器会检查文件并试运行启动器和 Gateway，再切换 `current`。新开的终端使用新版本，已有进程继续运行。回滚不需要网络，不更改配置、会话、登录 Shell 或系统服务。请保留正在使用的旧版本。可统一设置 `COSHCTL_PREFIX` 更改用户安装前缀。管理器不会覆盖其他来源的同名命令。
+更新 CLI 本身时使用个人分支的发布包。上游 `anolisa update self` 渠道不含个人分支的扩展。
 
 ## 发布
 
-`main` 用来同步上游，`personal/cosh-next` 用于验证，`personal/cosh` 表示稳定版本。使用 Python 3.11 或更新版本，按照[英文维护步骤](README.md#maintain-the-channel)构建候选包、快进稳定分支并推送新标签。工作流只在个人 Fork 中执行，macOS 和 Linux 的 ARM64、x86_64 四个构建和启动测试都成功后才会发布。修复源码后应使用新修订号，不移动已发布的标签。
+先把上游改动同步到 `personal/cosh-next`，验证通过后将 `personal/cosh` 快进到候选提交。推送新标签，例如 `cosh-caspar-v0.31.0-3` 对应 `0.31.0-caspar.3`。工作流为 macOS 和 Linux 的 aarch64、x86_64 构建并测试 CLI 和 raw 包。发布预发布版后，工作流会把安装包地址和 SHA-256 追加到 `cosh-caspar-index` 分支。保留历史条目和安装包供回滚使用。

@@ -90,6 +90,34 @@ const COMMAND: &str = "update";
 
 const ANOLISA_RPM_REPO_ID: &str = "anolisa-configured";
 
+/// Select an earlier raw release without permitting implicit downgrades.
+#[derive(Debug, Parser)]
+pub struct RollbackArgs {
+    /// Installed raw component name.
+    pub component: String,
+    /// Exact earlier version. Defaults to the highest published version below the current one.
+    #[arg(long, value_name = "VERSION")]
+    pub to: Option<String>,
+}
+
+/// Execute the owned-file replacement transaction for an explicit rollback.
+pub fn rollback(args: RollbackArgs, ctx: &CliContext) -> Result<(), CliError> {
+    let (query, txn) = super::rpm_backends::system(None);
+    let planned = plan_change(&args.component, ctx, &query, &txn, Some(&args))?;
+    let prepared = execution_intent(ctx).prepare(planned.plan.clone());
+    let outcome = application::execute_planned_update(
+        planned,
+        prepared,
+        ctx,
+        &query,
+        &txn,
+        privilege::is_root(),
+        super::install::RawEffectFactories::system(),
+    )
+    .map_err(application::ApplicationFailure::into_cli_error)?;
+    render_change("rollback", ctx, outcome).map(|_| ())
+}
+
 /// Arguments for the unified update command surface.
 ///
 /// `anolisa update <component>` updates a single component directly; the
@@ -534,7 +562,22 @@ pub(crate) fn plan_component_update(
     query: &dyn PackageQuery,
     txn: &dyn PackageTransaction,
 ) -> Result<PlannedComponentUpdate, CliError> {
-    let command = format!("update {input}");
+    plan_change(input, ctx, query, txn, None)
+}
+
+fn plan_change(
+    input: &str,
+    ctx: &CliContext,
+    query: &dyn PackageQuery,
+    txn: &dyn PackageTransaction,
+    rollback: Option<&RollbackArgs>,
+) -> Result<PlannedComponentUpdate, CliError> {
+    let verb = if rollback.is_some() {
+        "rollback"
+    } else {
+        "update"
+    };
+    let command = format!("{verb} {input}");
     let layout = common::resolve_layout(ctx);
     let journal_dir = rpm_install::journal_dir(&layout);
     let uid = privilege::effective_uid();
@@ -547,6 +590,20 @@ pub(crate) fn plan_component_update(
     let (resolved, view) = common::resolve_mutation_target(input, ctx, &command)?;
     let store = view.writable.state;
     let target = resolved.as_str();
+
+    if rollback.is_some()
+        && !matches!(
+            store
+                .find(ObjectKind::Component, target)
+                .map(|record| &record.binding),
+            Some(ProviderBinding::Owned { .. })
+        )
+    {
+        return Err(CliError::InvalidArgument {
+            command,
+            reason: "rollback requires an installed raw component in this scope".into(),
+        });
+    }
 
     // The probe target comes from the record; update never switches the
     // package a component is bound to.
@@ -601,10 +658,26 @@ pub(crate) fn plan_component_update(
                 &repo_config,
                 &command,
             )?;
-            let resolution =
-                resolve_raw(ctx, &layout, &env, inputs).map_err(|e| e.with_command(&command))?;
+            let resolution = if let Some(args) = rollback {
+                super::install::resolve_raw_before(
+                    ctx,
+                    &layout,
+                    &env,
+                    super::install::ResolveInputs {
+                        version: args.to.as_deref(),
+                        ..inputs
+                    },
+                    Some(&artifact.version),
+                )
+            } else {
+                resolve_raw(ctx, &layout, &env, inputs)
+            }
+            .map_err(|e| e.with_command(&command))?;
             let to_version = resolution.entry.version.clone();
-            let relation = version_relation(&artifact.version, &to_version);
+            let relation = match (rollback, version_relation(&artifact.version, &to_version)) {
+                (Some(_), VersionRelation::Older) => VersionRelation::ExplicitRollback,
+                (_, relation) => relation,
+            };
             owned_execution = Some((resolution, artifact.clone()));
             Some(OwnedUpdateResolution {
                 to_version,
@@ -773,7 +846,7 @@ pub(super) fn observe_update_facts(
 /// silently treated as an upgrade, so the planner's downgrade guard (U4)
 /// stays effective for it (a non-semver installed version that is actually
 /// newer must not be replaced by an older published one).
-fn version_relation(installed: &str, candidate: &str) -> VersionRelation {
+pub(super) fn version_relation(installed: &str, candidate: &str) -> VersionRelation {
     fn norm(s: &str) -> &str {
         let t = s.trim();
         t.strip_prefix('v').unwrap_or(t)
@@ -782,7 +855,7 @@ fn version_relation(installed: &str, candidate: &str) -> VersionRelation {
         semver::Version::parse(norm(installed)),
         semver::Version::parse(norm(candidate)),
     ) {
-        (Ok(installed), Ok(candidate)) => match candidate.cmp(&installed) {
+        (Ok(installed), Ok(candidate)) => match candidate.cmp_precedence(&installed) {
             std::cmp::Ordering::Less => VersionRelation::Older,
             std::cmp::Ordering::Equal => VersionRelation::Same,
             std::cmp::Ordering::Greater => VersionRelation::Newer,
@@ -1136,6 +1209,14 @@ fn render_application_outcome(
     ctx: &CliContext,
     application_outcome: application::ApplicationOutcome,
 ) -> ComponentUpdateResult {
+    render_change(COMMAND, ctx, application_outcome)
+}
+
+fn render_change(
+    verb: &str,
+    ctx: &CliContext,
+    application_outcome: application::ApplicationOutcome,
+) -> ComponentUpdateResult {
     for warning in application_outcome.warnings() {
         eprintln!("warning: {warning}");
     }
@@ -1156,6 +1237,7 @@ fn render_application_outcome(
     match application_outcome {
         application::ApplicationOutcome::NoOp { subject } => {
             render_result(
+                verb,
                 ctx,
                 &subject.component,
                 subject.package.as_deref(),
@@ -1172,6 +1254,7 @@ fn render_application_outcome(
         application::ApplicationOutcome::Preview { subject, steps } => {
             let plan_labels: Vec<String> = steps.iter().map(step_label).collect();
             render_result(
+                verb,
                 ctx,
                 &subject.component,
                 subject.package.as_deref(),
@@ -1195,6 +1278,7 @@ fn render_application_outcome(
             let updated = matches!(batch_outcome, UpdateOutcome::Updated);
             let plan_labels: Vec<String> = steps.iter().map(step_label).collect();
             render_result(
+                verb,
                 ctx,
                 &subject.component,
                 subject.package.as_deref(),
@@ -1216,6 +1300,7 @@ fn render_application_outcome(
 /// suppresses the human notices while `--json` always carries them.
 #[expect(clippy::too_many_arguments)]
 fn render_result(
+    verb: &str,
     ctx: &CliContext,
     component: &str,
     package: Option<&str>,
@@ -1229,7 +1314,7 @@ fn render_result(
 ) -> Result<(), CliError> {
     if ctx.json {
         return response::render_json(
-            COMMAND,
+            verb,
             UpdateResultPayload {
                 component: component.to_string(),
                 package: package.map(str::to_string),
@@ -1259,12 +1344,17 @@ fn render_result(
     if dry_run {
         println!(
             "{} {component} {}",
-            color.command("update"),
+            color.command(verb),
             color.muted("(dry-run — nothing updated)"),
         );
         match (from_version, to_version) {
             (Some(from), Some(to)) => {
-                println!("{} {from} → {to}", color.label("would update:"));
+                let label = if verb == "rollback" {
+                    "would roll back:"
+                } else {
+                    "would update:"
+                };
+                println!("{} {from} → {to}", color.label(label));
             }
             (Some(from), None) => println!("{} {from}", color.label("current:")),
             _ => {}
@@ -1277,7 +1367,11 @@ fn render_result(
     if updated {
         println!(
             "{} {component} {} → {}",
-            color.ok("✓ updated"),
+            color.ok(if verb == "rollback" {
+                "✓ rolled back"
+            } else {
+                "✓ updated"
+            }),
             from_version.unwrap_or("-"),
             to_version.unwrap_or("-"),
         );
@@ -4689,6 +4783,36 @@ sha256 = "{sha}"
             owned_artifact(&find_component(&c, "foo")).version,
             "0.2.0",
             "refused downgrade must not change the recorded version"
+        );
+    }
+
+    #[test]
+    fn explicit_rollback_uses_the_component_source_and_requires_an_older_release() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let c = ctx(tmp.path().join("sys"), InstallMode::System, false);
+        let layout = common::resolve_layout(&c);
+        seed_installed_raw(&c, "foo", "0.2.0-caspar.2", b"current\n");
+        let version = "0.2.0-caspar.1";
+        let source = publish_raw_repo(
+            &tmp.path().join("repo"),
+            &layout,
+            "foo",
+            version,
+            &raw_artifact("foo", version, b"previous\n"),
+        );
+        std::fs::write(layout.etc_dir.join("repo.toml"), format!(
+            "schema_version = 1\ndefault_backend = \"raw\"\n[backends.raw]\nbase_url = \"file:///missing\"\n[raw_sources]\nfoo = \"{source}\"\n"
+        )).expect("write repo");
+        let args = || RollbackArgs {
+            component: "foo".into(),
+            to: None,
+        };
+        rollback(args(), &c).expect("explicit rollback");
+        assert_eq!(owned_artifact(&find_component(&c, "foo")).version, version);
+        assert!(rollback(args(), &c).is_err());
+        assert_eq!(
+            std::fs::read(layout.bin_dir.join("foo")).expect("binary"),
+            b"previous\n"
         );
     }
 

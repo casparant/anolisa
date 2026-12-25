@@ -116,6 +116,17 @@ pub(crate) fn resolve_raw(
     env: &anolisa_env::EnvFacts,
     inputs: ResolveInputs<'_>,
 ) -> Result<RawResolution, CliError> {
+    resolve_raw_before(ctx, layout, env, inputs, None)
+}
+
+/// Apply the same index checks to an explicit rollback as to a normal update.
+pub(crate) fn resolve_raw_before(
+    ctx: &CliContext,
+    layout: &FsLayout,
+    env: &anolisa_env::EnvFacts,
+    inputs: ResolveInputs<'_>,
+    before: Option<&str>,
+) -> Result<RawResolution, CliError> {
     let ResolveInputs {
         component,
         package,
@@ -145,7 +156,13 @@ pub(crate) fn resolve_raw(
             command: COMMAND.to_string(),
             reason: format!("failed to parse distribution index {index_label}: {err}"),
         })?;
-    let index = installable_raw_index(full_index.clone());
+    let mut index = installable_raw_index(full_index.clone());
+    if let Some(installed) = before {
+        index.entries.retain(|row| {
+            super::super::update::version_relation(installed, &row.version)
+                == anolisa_core::planner::VersionRelation::Older
+        });
+    }
 
     // The index is keyed by the backend-native package name so that
     // `package_map` / `--package` select between alternate publications.
@@ -180,6 +197,12 @@ pub(crate) fn resolve_raw(
             .map(|s| format!("distribution index {index_label}: {}", s.reason)),
     );
     let entry = index.resolve(&query).map_err(|err| {
+        if let (Some(installed), ResolveError::NotFound) = (before, &err) {
+            return CliError::InvalidArgument {
+                command: COMMAND.to_string(),
+                reason: format!("no matching release of '{package}' older than {installed} for this platform and scope"),
+            };
+        }
         // A pinned version the installable index cannot satisfy gets a
         // dedicated refusal, symmetric with the rpm backend's version-pin
         // errors. The unfiltered index decides the wording: a version that
@@ -355,9 +378,11 @@ pub(crate) fn resolve_raw_inputs_for_component(
         os: env.os.clone(),
         arch: env.arch.clone(),
     };
-    let base_url = repo_config
-        .resolved_base_url(backend_name, backend, &host)
-        .map_err(|err| repo_config_err(err, true).with_command(command))?;
+    let base_url = match repo_config.raw_sources.get(&component) {
+        Some(url) => crate::repo_config::normalize_override_url(url),
+        None => repo_config.resolved_base_url(backend_name, backend, &host),
+    }
+    .map_err(|err| repo_config_err(err, true).with_command(command))?;
     // recorded_package wins via package_name's CLI-override slot, so a
     // `--package` install resolves the same package on update; None falls
     // through to repo.toml's package_map / component-name derivation.

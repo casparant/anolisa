@@ -84,7 +84,7 @@ pub(crate) fn host_backends(
     let layout = common::resolve_layout(ctx);
     let env = anolisa_env::EnvService::detect();
     let repo_config = common::load_repo_config(ctx, &layout, COMMAND, RepoPersistPolicy::Require)?;
-    let index_base_override = normalized_repo_override(args)?;
+    let index_base_override = component_repo(args, &repo_config, component)?;
     let (resolved, view) =
         common::resolve_install_target(component, ctx, &command, index_base_override.as_deref())?;
     let store = &view.writable.state;
@@ -103,6 +103,22 @@ pub(crate) fn host_backends(
 pub(crate) fn normalized_repo_override(args: &InstallArgs) -> Result<Option<String>, CliError> {
     args.repo
         .as_deref()
+        .map(|url| normalize_override_url(url).map_err(|err| repo_config_err(err, true)))
+        .transpose()
+}
+
+/// Use the same source for identity resolution, planning and installation.
+fn component_repo(
+    args: &InstallArgs,
+    config: &RepoConfig,
+    component: &str,
+) -> Result<Option<String>, CliError> {
+    if args.repo.is_some() || args.backend.as_deref().unwrap_or(&config.default_backend) != "raw" {
+        return normalized_repo_override(args);
+    }
+    config
+        .raw_sources
+        .get(component)
         .map(|url| normalize_override_url(url).map_err(|err| repo_config_err(err, true)))
         .transpose()
 }
@@ -327,7 +343,7 @@ pub(crate) fn plan_component(
     // the writable scope only. A user install may therefore shadow an
     // existing system installation without mutating or inheriting it. A
     // `--repo` override makes that repository's index the identity authority.
-    let index_base_override = normalized_repo_override(args)?;
+    let index_base_override = component_repo(args, &repo_config, input)?;
     let (component, view) =
         common::resolve_install_target(input, ctx, &command, index_base_override.as_deref())?;
     let store = view.writable.state;
@@ -681,7 +697,7 @@ pub(super) fn execute_planned(
     } = planned;
     let layout = common::resolve_layout(ctx);
     let repo_config = common::load_repo_config(ctx, &layout, COMMAND, RepoPersistPolicy::Require)?;
-    let index_base_override = normalized_repo_override(args)?;
+    let index_base_override = component_repo(args, &repo_config, &component)?;
     let component_index =
         invocation_component_index(&layout, env, &repo_config, index_base_override.as_deref());
     let state_path = layout.state_dir.join("installed.toml");
@@ -953,7 +969,11 @@ fn resolve_owned_artifact(
         .map_err(|err| repo_config_err(err, true))?;
 
     let mut warnings: Vec<String> = Vec::new();
-    let (base_url, repository_origin) = match args.repo.as_deref() {
+    let source = args
+        .repo
+        .as_ref()
+        .or_else(|| repo_config.raw_sources.get(&component));
+    let (base_url, repository_origin) = match source {
         Some(override_url) => {
             let normalized =
                 normalize_override_url(override_url).map_err(|err| repo_config_err(err, true))?;
@@ -962,7 +982,14 @@ fn resolve_owned_artifact(
                     "--repo uses plaintext http ({normalized}) — artifacts are still sha256-verified on the raw backend, but the index itself is unauthenticated",
                 ));
             }
-            (normalized, Some(RawRepositoryOrigin::CliOverride))
+            let origin = if args.repo.is_some() {
+                Some(RawRepositoryOrigin::CliOverride)
+            } else {
+                repo_config
+                    .source_path()
+                    .map(|file| RawRepositoryOrigin::Config(file.to_path_buf()))
+            };
+            (normalized, origin)
         }
         None => {
             let host = HostVars {
@@ -979,7 +1006,6 @@ fn resolve_owned_artifact(
             (base_url, origin)
         }
     };
-    let index_base_override = normalized_repo_override(args)?;
     let package = resolve_raw_package(
         layout,
         env,
@@ -987,7 +1013,7 @@ fn resolve_owned_artifact(
         backend,
         &component,
         args.package.as_deref(),
-        index_base_override.as_deref(),
+        source.map(|_| base_url.as_str()),
     );
     resolve_raw(
         ctx,

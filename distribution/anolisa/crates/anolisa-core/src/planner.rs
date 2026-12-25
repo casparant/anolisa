@@ -96,6 +96,8 @@ pub enum VersionRelation {
     Same,
     /// Older — downgrades are refused (U4).
     Older,
+    /// The operator explicitly requested a verified, strictly older raw version.
+    ExplicitRollback,
     /// Not comparable (non-semver) — refused (U4).
     Indeterminate,
 }
@@ -566,16 +568,18 @@ fn plan_update(req: &UpdateRequest, facts: &Facts) -> Result<Plan, PlanError> {
                     VersionRelation::Same => Ok(Plan::NoOp {
                         reason: NoOpReason::AlreadyLatest,
                     }), // U2
-                    VersionRelation::Newer => Ok(Plan::execute(vec![
-                        // U3
-                        Step::BackupFiles,
-                        Step::DownloadVerify,
-                        Step::RemoveOwnedFiles,
-                        Step::PlaceFiles,
-                        Step::SetCapabilities,
-                        Step::RestartServices,
-                        Step::WriteRecord(RecordWrite::Owned),
-                    ])),
+                    VersionRelation::Newer | VersionRelation::ExplicitRollback => {
+                        Ok(Plan::execute(vec![
+                            // U3
+                            Step::BackupFiles,
+                            Step::DownloadVerify,
+                            Step::RemoveOwnedFiles,
+                            Step::PlaceFiles,
+                            Step::SetCapabilities,
+                            Step::RestartServices,
+                            Step::WriteRecord(RecordWrite::Owned),
+                        ]))
+                    }
                     VersionRelation::Older => Err(PlanError::RefuseDowngrade), // U4
                     VersionRelation::Indeterminate => Err(PlanError::IndeterminateVersion), // U4
                 }

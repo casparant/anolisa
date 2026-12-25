@@ -237,7 +237,7 @@ pub(super) fn run_with_dependencies_classified(
     execute_planned_update(planned, prepared, ctx, query, txn, is_root, effects)
 }
 
-fn execute_planned_update(
+pub(super) fn execute_planned_update(
     planned: PlannedComponentUpdate,
     prepared: PreparedExecution,
     ctx: &CliContext,

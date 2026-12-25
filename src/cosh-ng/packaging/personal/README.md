@@ -1,88 +1,81 @@
 # Personal cosh distribution
 
-This is the personal channel of [casparant/anolisa](https://github.com/casparant/anolisa).
-It includes native agy conversations and live `/harness` switching.
-The upstream workspace version stays unchanged. Personal tags use
-`cosh-caspar-v0.31.0-1` and installed builds use `0.31.0-caspar.1`.
+[中文](README_zh.md)
 
-## Install
+Use the ANOLISA CLI from [casparant/anolisa](https://github.com/casparant/anolisa)
+to manage the `cosh-ng` component. Run `cosh` to start the shell. The personal
+build supports native agy conversations and live `/harness` switching.
 
-You need Bash, curl and Python 3.9 or later on macOS or Linux.
-Use a regular user account. Choose a personal prerelease, check its source,
-then download the manager and checksum list. For the first release:
+## Install for the current user
+
+The fork adds per-component sources and explicit rollback. Use a regular
+user account. First check for existing commands in `~/.local/bin` and move
+any conflicting personal installations aside. The macOS binaries are not
+notarized. The checksum file detects download errors and comes from the
+same release.
 
 ```bash
-tag=cosh-caspar-v0.31.0-1
+tag=cosh-caspar-v0.31.0-2
 base="https://github.com/casparant/anolisa/releases/download/$tag"
-curl -fLO "$base/coshctl"
-curl -fLO "$base/SHA256SUMS"
-grep '  coshctl$' SHA256SUMS | shasum -a 256 -c -
-python3 coshctl install --version 0.31.0-caspar.1
+case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; esac
+case "$(uname -m)" in arm64|aarch64) arch=aarch64 ;; x86_64) arch=x86_64 ;; esac
+file="anolisa-$os-$arch.tar.gz"
+(
+  set -e
+  tmp=$(mktemp -d)
+  cd "$tmp"
+  curl -fLO "$base/$file"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v f="$file" '$2 == f' SHA256SUMS | shasum -a 256 -c -
+  mkdir -p "$HOME/.local/bin"
+  tar -xzf "$file" -C "$HOME/.local/bin" anolisa
+)
 export PATH="$HOME/.local/bin:$PATH"
-coshctl status
+anolisa rollback --help
+```
+
+Run `anolisa list` once to initialize the default repository configuration
+if necessary. Add the following table to `~/.config/anolisa/repo.toml` with
+the default raw backend. Preserve the existing backend definitions.
+An explicit `install --repo` takes precedence.
+
+```toml
+[raw_sources]
+cosh-ng = "https://raw.githubusercontent.com/casparant/anolisa/cosh-caspar-index/v1"
+```
+
+```bash
+anolisa install cosh-ng
+anolisa status cosh-ng
+anolisa doctor cosh-ng
 cosh --version
+cosh agent list
 ```
 
-The manager checks SHA-256 against the same release. This detects damaged
-downloads. It does not independently authenticate the publisher.
-macOS binaries are not notarized. To build locally with Rust stable and
-the system developer tools, use a clean checkout matching the release:
+## Manage versions
+
+Choose the command for the desired operation. A rollback without a pin
+selects the highest compatible release below the installed version.
+Rollback requires access to the configured index and archive. It changes
+component files only. Conversations and harness settings stay in place.
 
 ```bash
-git clone --depth 1 --branch "$tag" https://github.com/casparant/anolisa.git cosh-source
-python3 coshctl install --version 0.31.0-caspar.1 --source "$PWD/cosh-source"
+anolisa update cosh-ng
+anolisa --dry-run rollback cosh-ng
+anolisa rollback cosh-ng
+anolisa rollback cosh-ng --to 0.31.0-caspar.1
+anolisa uninstall cosh-ng
 ```
 
-The source option builds the four Rust programs in the version directory.
-It takes the launcher, manager and static resources from the release.
-You can remove the checkout after installation.
+Use the fork release assets to update the CLI itself. The official
+`anolisa update self` channel does not carry the fork extensions.
 
-## Update or roll back
+## Publish
 
-```bash
-coshctl upgrade
-coshctl list
-coshctl rollback
-coshctl rollback 0.31.0-caspar.1
-```
-
-Updates select the highest personal revision for your OS and architecture
-among the 100 most recent GitHub releases. For a local build, check out the
-new tag and use `coshctl upgrade --source /path/to/checkout`. For offline
-installation or upgrade, replace `--version VERSION` with
-`--archive /path/to/cosh-ng-VERSION-OS-ARCH.tar.gz` and keep the matching
-`SHA256SUMS` beside it. Revision zero is reserved for local fallback builds.
-
-The manager installs under `~/.local/opt/cosh-caspar/versions` and switches
-`current` after checking the files and starting the launcher and Gateway.
-The next Shell sees the new build. Existing processes keep running.
-`rollback` selects the previous installation without network access. It
-does not revert configuration, conversations, login shells or system
-services. Keep previous versions available to running terminals.
-Set `COSHCTL_PREFIX` consistently to use a different user prefix.
-The manager refuses to replace unrelated commands in `bin`.
-
-## Maintain the channel
-
-Keep `main` synchronized with the official upstream. Merge selected upstream
-changes into `personal/cosh-next`, run the affected cosh tests and build a
-candidate from the repository root with Python 3.11+:
-
-```bash
-python3 src/cosh-ng/packaging/personal/package.py 2 --output dist/candidate
-COSHCTL_PREFIX="$PWD/dist/trial" python3 dist/candidate/coshctl install --archive dist/candidate/*.tar.gz
-```
-
-After validation, fast-forward `personal/cosh` to the candidate. Push a new
-tag pointing at that commit. Never move a published tag.
-
-```bash
-git push casparant personal/cosh-next personal/cosh
-git tag -a cosh-caspar-v0.31.0-2 personal/cosh -m 'Personal cosh 0.31.0-caspar.2'
-git push casparant refs/tags/cosh-caspar-v0.31.0-2
-```
-
-The fork-only workflow builds and smoke-tests the native macOS and Linux
-ARM64 and x86_64 packages. The publishing job needs all four packages and
-creates a GitHub prerelease. If a job fails, inspect its logs before
-retrying. A source fix requires a new revision.
+Sync upstream into `personal/cosh-next`, validate the candidate and
+fast-forward `personal/cosh`. Push a fresh tag such as
+`cosh-caspar-v0.31.0-3` for version `0.31.0-caspar.3`. The workflow builds
+and tests the CLI and raw packages on macOS and Linux for aarch64 and
+x86_64. After publishing the prerelease, it appends the verified package
+locations and SHA-256 digests to the `cosh-caspar-index` branch. Keep old
+entries and assets available for rollback.

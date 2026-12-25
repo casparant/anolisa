@@ -1,86 +1,123 @@
 #!/usr/bin/env python3
-"""Assemble a personal build from cosh-ng's native raw staging layout."""
+"""Build user-mode raw artifacts and a versioned ANOLISA distribution index."""
 
 import argparse
-import json
+import hashlib
 import os
-from pathlib import Path
-import shutil
+import platform
+import re
 import subprocess
 import tarfile
 import tempfile
 import tomllib
+from pathlib import Path
 
-import coshctl
+ROOT = Path(__file__).resolve().parents[2]
+TARGETS = [(os_name, arch) for os_name in ("macos", "linux") for arch in ("aarch64", "x86_64")]
+PATTERN = re.compile(r"cosh-ng-(\d+\.\d+\.\d+-caspar\.\d+)-(linux|macos)-(aarch64|x86_64)\.tar\.gz")
 
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
+def sha256(file):
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def build(root, number, output):
-    version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    personal = f"{version}-caspar.{number}"
-    coshctl.version_key(personal)
-    tag = f"cosh-caspar-v{version}-{number}"
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    changes = subprocess.check_output(
-        ["git", "status", "--porcelain", "--untracked-files=normal", "--", "."], cwd=root
+def pack(stage, destination, version, system, arch):
+    manifest = stage / ".anolisa/component.toml"
+    text = manifest.read_text()
+    upstream = tomllib.loads(text)["component"]["version"]
+    if not version.startswith(upstream + "-caspar."):
+        raise ValueError("workspace and personal version mismatch")
+    text = text.replace(f'version = "{upstream}"', f'version = "{version}"', 1)
+    text = text.replace('modes = ["user", "system"]', 'modes = ["user"]')
+    text = text.replace('modes = ["system", "user"]', 'modes = ["user"]')
+    if system == "macos":
+        # Allow the OS to finish its first-launch assessment after replacement.
+        text = text.replace("timeout_secs = 5\n", "timeout_secs = 30\n")
+    if tomllib.loads(text)["component"]["layout"]["modes"] != ["user"]:
+        raise ValueError("personal builds must use the user layout")
+    manifest.write_text(text)
+    launcher = stage / "bin/cosh"
+    header, body = launcher.read_text().split("\n", 1)
+    launcher.write_text(header + '\nif [[ $# == 1 && "$1" == --version ]]; then\n'
+                        + f"    echo 'cosh {version}'\n    exit 0\nfi\n" + body)
+    destination.mkdir(parents=True, exist_ok=True)
+    archive = destination / f"cosh-ng-{version}-{system}-{arch}.tar.gz"
+    with tarfile.open(archive, "w:gz") as output:
+        for file in sorted(stage.rglob("*")):
+            if file.is_file():
+                member = output.gettarinfo(str(file), file.relative_to(stage).as_posix())
+                member.uid = member.gid = 0
+                member.uname = member.gname = ""
+                with file.open("rb") as contents:
+                    output.addfile(member, contents)
+    print(archive)
+
+
+def build(revision, destination):
+    if revision < 1:
+        raise ValueError("expected a positive personal revision")
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    system = {"Darwin": "macos", "Linux": "linux"}[platform.system()]
+    arch = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
+    subprocess.run(["cargo", "build", "--release", "--workspace", "--locked"], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        subprocess.run(["bash", "packaging/raw/package.sh", "stage"], cwd=ROOT,
+                       env=dict(os.environ, DESTDIR=tmp, BIN_DIR=str(ROOT / "target/release")),
+                       check=True)
+        pack(Path(tmp), destination, f"{version}-caspar.{revision}", system, arch)
+
+
+def index(directory, root, release):
+    root.mkdir(parents=True, exist_ok=True)
+    target_list = ", ".join(f'{{ os = "{os_name}", arch = "{arch}" }}' for os_name, arch in TARGETS)
+    (root / "components-v2.toml").write_text(
+        'schema_version = 2\n\n[[components]]\nname = "cosh-ng"\n'
+        + f"targets = [{target_list}]\n"
     )
-    if changes:
-        raise SystemExit("Commit or stash changes in cosh-ng before packaging")
-    subprocess.run(["cargo", "build", "--workspace", "--release", "--locked"], cwd=root, check=True)
-    output.mkdir(parents=True, exist_ok=True)
-    archive = output / coshctl.filename(personal)
-    with tempfile.TemporaryDirectory(dir=root / "target") as tmp:
-        stage = Path(tmp)
-        subprocess.run(
-            ["bash", "packaging/raw/package.sh", "stage"], cwd=root, check=True,
-            env=dict(os.environ, DESTDIR=str(stage), BIN_DIR=str(root / "target/release")),
-        )
-        manager = stage / "bin/coshctl"
-        shutil.copyfile(HERE / "coshctl.py", manager)
-        manager.chmod(0o755)
-        launcher = stage / "bin/cosh"
-        header, body = launcher.read_text().split("\n", 1)
-        # Keep the runtime version and the upstream package contract untouched.
-        launcher.write_text(
-            header + "\n"
-            + 'if [[ $# == 1 && "$1" == --version ]]; then\n'
-            + f"    echo 'cosh {personal}'\n    exit 0\nfi\n" + body
-        )
-        info = {
-            "version": personal,
-            "target": coshctl.host(),
-            "commit": commit,
-            "tag": tag,
-            "files": {
-                p.relative_to(stage).as_posix(): coshctl.digest(p)
-                for p in sorted(stage.rglob("*"))
-                if p.is_file() and p.name != "resources.conf"
-            },
-        }
-        (stage / "personal.json").write_text(json.dumps(info, indent=2) + "\n")
-        with tarfile.open(archive, "w:gz") as package:
-            for path in sorted(stage.rglob("*")):
-                if path.is_file():
-                    member = package.gettarinfo(str(path), path.relative_to(stage).as_posix())
-                    member.uid = member.gid = 0
-                    member.uname = member.gname = ""
-                    with path.open("rb") as contents:
-                        package.addfile(member, contents)
-        shutil.copyfile(manager, output / "coshctl")
-        (output / "coshctl").chmod(0o755)
-    with (output / "SHA256SUMS").open("w") as checksums:
-        for path in [archive, output / "coshctl"]:
-            checksums.write(f"{coshctl.digest(path)}  {path.name}\n")
-    print(f"Built {archive} from {commit} for {tag}")
+    path = root / "index-v2.toml"
+    text = path.read_text() if path.exists() else 'schema_version = 1\npublisher = "casparant"\n'
+    seen = {(row["version"], row["os"], row["arch"]) for row in tomllib.loads(text).get("entries", [])}
+    for archive in sorted(directory.glob("cosh-ng-*.tar.gz")):
+        match = PATTERN.fullmatch(archive.name)
+        if not match:
+            raise ValueError(f"unexpected archive {archive}")
+        version, system, arch = match.groups()
+        if (version, system, arch) in seen:
+            raise ValueError(f"duplicate version or target: {archive}")
+        with tarfile.open(archive) as package:
+            manifest = tomllib.loads(package.extractfile(".anolisa/component.toml").read().decode())
+        component = manifest["component"]
+        if (component["version"] != version or component["name"] != "cosh-ng"
+                or system not in component["platform"]["os"] or arch not in component["platform"]["arch"]):
+            raise ValueError("artifact name does not match the embedded manifest")
+        url = f"https://github.com/casparant/anolisa/releases/download/{release}/{archive.name}" if release else archive.resolve().as_uri()
+        text += f'''
+[[entries]]
+component = "cosh-ng"
+version = "{version}"
+channel = "stable"
+backend = "raw"
+artifact_type = "tar_gz"
+url = "{url}"
+os = "{system}"
+arch = "{arch}"
+install_modes = ["user"]
+sha256 = "{sha256(archive)}"
+'''
+    tomllib.loads(text)
+    path.write_text(text)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("number", type=int, help="personal revision (0 is the local fallback)")
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--source", type=Path, default=ROOT, help="cosh-ng source tree")
+    parser.add_argument("--output", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--revision", type=int)
+    action.add_argument("--index", type=Path)
+    parser.add_argument("--release")
     args = parser.parse_args()
-    build(args.source.resolve(), args.number, args.output.resolve())
+    if args.index:
+        index(args.output, args.index, args.release)
+    else:
+        build(args.revision, args.output)
