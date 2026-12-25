@@ -20,8 +20,10 @@ import copy
 import json
 import math
 import os
+import stat
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,21 +74,109 @@ def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> N
                 pass
 
 
-def validate_resume_args(resume_from: str | None, retry_failed: bool) -> str | None:
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in text)
+
+
+def _has_available_home() -> bool:
+    """Return True when a non-blank, control-free home directory is resolvable."""
+    for key in (("USERPROFILE", "HOMEPATH", "HOME") if os.name == "nt" else ("HOME",)):
+        if key in os.environ:
+            if not os.environ[key].strip() or _has_control_chars(os.environ[key]):
+                return False
+            break
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        return False
+    return bool(home_str.strip()) and not _has_control_chars(home_str)
+
+
+def _coerce_resume_path(resume_from: object) -> str | None:
+    if isinstance(resume_from, str):
+        return resume_from
+    if isinstance(resume_from, os.PathLike):
+        raw = os.fspath(resume_from)
+        return raw if isinstance(raw, str) else None
+    return None
+
+
+def normalize_resume_path(resume_from: str | os.PathLike[str]) -> str:
+    """Validate syntax and expand leading ``~`` for ``--resume-from`` without trimming."""
+    raw = _coerce_resume_path(resume_from)
+    if raw is None or not raw.strip():
+        raise ValueError("--resume-from must be a non-empty directory path")
+    if _has_control_chars(raw):
+        raise ValueError("--resume-from must not contain control characters")
+    if raw.startswith("~"):
+        tilde_prefixes = tuple(f"~{sep}" for sep in (os.sep, os.altsep) if sep)
+        if (raw == "~" or raw.startswith(tilde_prefixes)) and not _has_available_home():
+            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+        try:
+            expanded = str(Path(raw).expanduser())
+        except RuntimeError as exc:
+            raise ValueError(
+                "Cannot resolve --resume-from: home directory is unavailable or blank"
+            ) from exc
+        if not expanded.strip() or _has_control_chars(expanded):
+            raise ValueError("Cannot resolve --resume-from: home directory is unavailable or blank")
+        return expanded
+    # Preserve literal whitespace and anchor ./~/... to cwd so downstream ~ expansion cannot misdirect.
+    candidate = Path(raw)
+    if not candidate.is_absolute() and candidate.parts and candidate.parts[0].startswith("~"):
+        return str(Path.cwd() / candidate)
+    return raw
+
+
+def _check_missing_resume_ancestors(candidate: Path, resume_from: object) -> None:
+    for ancestor in candidate.parents:
+        try:
+            anc_st = os.lstat(ancestor)
+            anc_is_dir = stat.S_ISDIR(anc_st.st_mode) or (
+                stat.S_ISLNK(anc_st.st_mode) and ancestor.is_dir()
+            )
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+        if not anc_is_dir:
+            raise ValueError(f"Resume path has a non-directory ancestor: {ancestor}") from None
+        break
+
+
+def validate_resume_args(
+    resume_from: str | os.PathLike[str] | None, retry_failed: bool
+) -> str | None:
     """Validate --resume-from and --retry-failed CLI arguments before batch setup."""
-    if retry_failed and not (isinstance(resume_from, str) and resume_from.strip()):
+    raw = _coerce_resume_path(resume_from)
+    if retry_failed and (raw is None or not raw.strip()):
         raise ValueError("--retry-failed requires --resume-from DIR")
     if resume_from is None:
         return None
-    if not isinstance(resume_from, str) or not resume_from.strip():
-        raise ValueError("--resume-from must be a non-empty directory path")
-    # Whitespace can distinguish two different checkpoint directories.
-    candidate = Path(resume_from)
-    if not candidate.exists():
-        raise ValueError(f"Resume directory not found: {resume_from}")
-    if not candidate.is_dir():
+    candidate = Path(normalize_resume_path(resume_from))
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        _check_missing_resume_ancestors(candidate, resume_from)
+        raise ValueError(f"Resume directory not found: {resume_from}") from None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
         raise ValueError(f"Resume path is not a directory: {resume_from}")
-    return str(candidate.resolve())
+    try:
+        resolved = candidate.resolve(strict=True)
+        is_dir = resolved.is_dir()
+    except FileNotFoundError:
+        raise ValueError(f"Resume directory not found: {resume_from}") from None
+    except NotADirectoryError as exc:
+        raise ValueError(f"Resume path has a non-directory ancestor: {resume_from}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve --resume-from {resume_from!r}: {exc}") from exc
+    if not is_dir:
+        raise ValueError(f"Resume path is not a directory: {resume_from}")
+    return str(resolved)
 
 
 def _validated_task_id(task_id: Any, source: str) -> str:
@@ -246,6 +336,7 @@ def load_resume_state(
     retry_failed: bool = False,
     task_meta: Mapping[str, Mapping[str, Any]] | None = None,
     judge_model: str | None = None,
+    model_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
     """Load completed trials from *resume_dir* and compute remaining trials per task.
 
@@ -257,7 +348,11 @@ def load_resume_state(
     if not isinstance(trials, int) or isinstance(trials, bool) or trials < 1:
         raise ValueError(f"Invalid --trials value: {trials!r} (expected integer >= 1)")
 
-    root = Path(resume_dir)
+    if resume_dir is None:
+        raise ValueError("--resume-from must be a non-empty directory path")
+    resolved_resume_dir = validate_resume_args(resume_dir, False)
+    assert resolved_resume_dir is not None
+    root = Path(resolved_resume_dir)
     checkpoint_path = root / CHECKPOINT_FILENAME
     results_path = root / "batch_results.json"
 
@@ -342,6 +437,15 @@ def load_resume_state(
         entries_raw = data.get("entries")
         if not isinstance(entries_raw, list):
             raise ValueError(f"{checkpoint_path}: expected 'entries' list")
+        # The writer counts raw entries before deduplication and retry filtering.
+        # A missing entry would otherwise schedule a completed trial again.
+        if "completed_runs" in data:
+            completed = data["completed_runs"]
+            if type(completed) is not int or completed != len(entries_raw):
+                raise ValueError(
+                    f"{checkpoint_path}: expected completed_runs to match the "
+                    f"number of entries ({len(entries_raw)}). Restore the original checkpoint."
+                )
         for item in entries_raw:
             if not isinstance(item, dict):
                 raise ValueError(f"{checkpoint_path}: expected entry mapping in 'entries'")
@@ -353,6 +457,11 @@ def load_resume_state(
                 if not isinstance(model, str) or not model.strip():
                     raise ValueError(f"{checkpoint_path}: invalid user_agent_model")
                 entry["user_agent_model"] = model
+            if "model_id" in item:
+                model = item["model_id"]
+                if not isinstance(model, str) or not model.strip():
+                    raise ValueError(f"{checkpoint_path}: invalid model_id")
+                entry["model_id"] = model
             if "web_real_warned" in item:
                 entry["web_real_warned"] = item["web_real_warned"] is True
             raw_entries.append(entry)
@@ -430,6 +539,16 @@ def load_resume_state(
             raise ValueError(
                 f"Judge model mismatch for {key[0]} trial {key[1]}. "
                 "Restore the original judge model or start a new trace directory."
+            )
+        if (
+            model_id is not None
+            and "model_id" in entry
+            and not entry["trial"].get("error")
+            and entry["model_id"] != model_id
+        ):
+            raise ValueError(
+                f"Model mismatch for {key[0]} trial {key[1]}. "
+                "Restore the original model or start a new trace directory."
             )
         # Only retained evidence needs to match. A task with no completed
         # trials, or only discarded errors, can start with a new definition.
@@ -618,6 +737,13 @@ def write_batch_checkpoint(
             **(
                 {"user_agent_model": item["user_agent_model"]}
                 if "user_agent_model" in item
+                else {}
+            ),
+            # Retained legacy grades have no known model. Never infer it
+            # from this run, even if another trial of the same task used it.
+            **(
+                {"model_id": item["model_id"]}
+                if "model_id" in item
                 else {}
             ),
             "web_real_warned": item.get("web_real_warned", item["task_id"] in warned),

@@ -140,7 +140,7 @@ swe-runner
 3. Loads the dataset and applies filters.
 4. Prepares one workspace per instance.
 5. Invokes the selected agent adapter.
-6. Extracts git diff from the workspace as `model_patch`.
+6. Extracts the workspace diff as `model_patch`. An untracked nested Git repository without a commit is skipped so edits in the parent project are retained.
 7. Writes per-instance results, `preds.json`, input manifests, and run metadata.
 
 ### Datasets
@@ -522,8 +522,10 @@ still use the per-instance checks.
 
 For a local `.json`, `.jsonl` or `.parquet` file, keep one dataset row per
 instance ID you evaluate. Two rows with the same ID would share one verdict.
-If a selected ID occurs twice, `evaluate` stops before publishing predictions.
-Duplicates outside the selection do not block grading.
+If a selected ID is missing or repeated, `evaluate` stops before publishing
+predictions or recording a dataset digest. Correct the inputs and retry
+with the same ID if this was a new run. Duplicates outside the selection
+do not block grading.
 
 For new runs using a local `.json`, `.jsonl` or `.parquet` file, the runner
 records its SHA-256 in `local-dataset.sha256` in the run log directory.
@@ -623,6 +625,13 @@ it reports the path and stops before replacing prior traces or CSVs.
 If multiple paths point to the same OpenClaw profile directory, collection
 reads it once per invocation. Distinct profile directories still count
 separately even when they contain matching session IDs.
+
+In linked OpenClaw JSONL sessions, `analyze-traces` follows the last entry's
+`parentId` chain. If OpenClaw replaces a tool result, only the turns on that
+path contribute to the trace and CSV metrics. Flat sessions keep file order.
+For linked logs the reader indexes IDs and reads the file a second time.
+If links are ambiguous or the file changes during analysis, retry with a
+complete, stable copy.
 
 When reconstructing OpenClaw JSONL, a negative token count is skipped.
 The reader tries the next supported name for that count and defaults
@@ -772,6 +781,12 @@ The report counts one active SQLite store per original instance ID. After
 normalized name, unless `run_metadata.json` identifies another owner for
 that directory. Other legacy profiles keep their directory names. Distinct
 marked IDs remain separate even when their normalized names match.
+
+Choose a separate report path such as `--output report.json`. The report
+cannot replace the run's `run_metadata.json` or write a profile's
+`.swe-runner-instance-id`, even in a legacy profile without a marker.
+Save reports outside the profiles directory or directly in its root.
+Creating a visible subdirectory there would add an empty profile to the next scan.
 
 If a SQLite event repeats a field used to select a billed message or read
 its usage, `token-report` stops and identifies the store and field. The

@@ -65,6 +65,17 @@ class TestValidateCronExpr:
     def test_rejects_line_breaks_and_percent(self, expr):
         assert validate_cron_expr(expr) is False
 
+    @pytest.mark.parametrize(
+        "expr",
+        ["# 0 * * *", "PATH=/tmp 0 * * *", "0\x0b* * * *", "0\x7f * * * *"],
+    )
+    def test_rejects_comment_assignment_and_control_tokens(self, expr):
+        # Comment/assignment fields cannot be recognized as plugin-owned
+        # by _CRON_JOB, so a schedule written from them could never be
+        # listed or removed. Control tokens are rejected by validator
+        # policy even where the ownership matcher would still match.
+        assert validate_cron_expr(expr) is False
+
 
 class TestParseSchedulesUpdate:
     def test_exact_duplicates_keep_first_position_and_remove_once(self) -> None:
@@ -636,6 +647,18 @@ class TestCronLineBreakGuard:
             assert cleanup(workspace) is True
         assert installed == [unrelated]
 
+    @pytest.mark.parametrize(
+        "schedule", ["# 0 * * *", "PATH=/tmp 0 * * *", "not-a-cron"]
+    )
+    @patch("hermes.cron._write_crontab", return_value=True)
+    @patch("hermes.cron._read_crontab")
+    def test_sync_fails_closed_on_unownable_schedule(
+        self, mock_read, mock_write, schedule
+    ):
+        assert CrontabManager.sync("/ws", [schedule]) is False
+        mock_read.assert_not_called()
+        mock_write.assert_not_called()
+
     @pytest.mark.parametrize("bad_char", ["\n", "\r", "%"])
     @patch("hermes.cron._write_crontab", return_value=True)
     @patch("hermes.cron._read_crontab")
@@ -1028,6 +1051,7 @@ class TestCrontabLockDiagnostics:
 
         assert len(warnings) == 2
         assert "Failed to remove cron entries for old workspace /old" in warnings[0]
+        assert "cron jobs may still be active" in warnings[0]
         assert "Failed to install cron entries for /new" in warnings[1]
         for warning in warnings:
             assert lock_dir in warning
@@ -1071,6 +1095,7 @@ class TestCrontabLockDiagnostics:
 
         assert len(warnings) == 2
         assert "crontab -e" in warnings[0]
+        assert "cron jobs may still be active" in warnings[0]
         assert "manual retry" in warnings[1]
         for warning in warnings:
             assert lock_dir not in warning

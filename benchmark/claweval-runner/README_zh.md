@@ -61,7 +61,7 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 请修正该数字后重新运行。同一个对象内出现重复键（例如两个顶层 `agents`）时也会这样
 处理，因为重写后只会留下最后一项。请合并这些内容，或删除不需要的一项。报错不会显示
 键名，许多编辑器会标出 JSON 中的重复键。解析 `--config`、`OPENCLAW_CONFIG` 或默认
-`~/.openclaw/openclaw.json` 时，脚本会拒绝空白显式路径、NUL 字节以及主目录不可用或为空白时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
+`~/.openclaw/openclaw.json` 时，脚本会拒绝空白显式路径、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径目标，以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格并将 `./~/...` 锚定在当前目录。
 
 `ce-runner` 注册或移除任务工具时遵循同样的规则：配置含有这类内容时不会启动任务；
 清理时会记录错误，并保持 `openclaw.json`、`openclaw.json.last-good` 和
@@ -81,8 +81,9 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 只读取配置，接受这样的文件。
 
 当 `scripts/setup_env.py` 或 `scripts/check_openclaw_env.py` 收到空字符串或仅含空白的
-`--config` / `-c`、含 NUL 字节的 `--config`、完整 setup 下的目录型 `--config`，或在主目录
-为空白/不可用时解析 `~/...` 或默认配置路径，都会在执行搭建或清理前以状态码 2 报错退出。
+`--config` / `-c`、Unicode `Cc` 控制字符、尾随平台路径分隔符、目录或非目录父路径型
+`--config`，或在主目录为空白、含控制字符或不可用时解析 `~/...` 或默认配置路径，
+都会在执行搭建、探测或清理前以状态码 2 报错退出。
 省略 `--config` 时按 `$OPENCLAW_CONFIG`（保留字面空格）或 `~/.openclaw/openclaw.json`
 解析；字面相对路径 `./~/...` 会锚定在当前目录，不会被展开到 `$HOME`。
 
@@ -108,7 +109,7 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 ```
 
 未传（或传空白）`--base-url`、`--model-id` 或 `--judge-model-id` 时，`scripts/configure_model.py` 会依次回退读取 `MODEL_BASE_URL`、`MODEL_ID` 和 `JUDGE_MODEL_ID`，最后才使用静态默认值；显式 CLI 参数优先级最高。
-`--config-dir` 会拒绝空白值、NUL 字节、已存在的非目录路径以及主目录不可用或为空白时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
+`--config-dir` 会在交互输入或写入前拒绝空白值、Unicode `Cc` 控制字符、已存在的非目录路径、非目录父路径以及主目录不可用、为空白或含控制字符时的 `~` 展开，同时保留路径中的字面空格和 `./~/...`。
 
 如果目录中有多个配置名通过符号链接指向同一个文件，例如
 `config_general.yaml -> config.yaml`，脚本只更新该文件一次，并写入这些配置名
@@ -194,9 +195,9 @@ ID 的会话时也遵循这一规则。每次追问都必须新建或更新返�
 若未返回 ID，则检查请求使用的 ID。记录缺失或未更新时，运行器会报告
 `session_file_missing`，停止对话并跳过评分。追问时不会改用其他刚写入的记录。
 
-命令行首轮或后续轮次的 JSON 结果报告回复达到长度上限、中止或出错时，
-即使进程退出码为零，运行器也会跳过评分，并分别报告 `cli_turn_length`、
-`cli_turn_aborted` 或 `cli_turn_error`。JSON 回复前后的独立日志行
+命令行首轮或后续轮次的 JSON 结果报告回复达到长度上限、中止、出错或仍有工具调用
+待完成时，即使进程退出码为零，运行器也会跳过评分，并分别报告 `cli_turn_length`、
+`cli_turn_aborted`、`cli_turn_error` 或 `cli_turn_toolUse`。JSON 回复前后的独立日志行
 不影响结果和会话 ID 的识别。如果命令行没有输出可用的 JSON，
 运行器仍会检查会话文件是否有更新。
 
@@ -223,10 +224,13 @@ ClawEval 从最后一条记录沿 `parentId` 回溯到根节点，再读取对�
 消息均不算作答，也不会覆盖本轮已有的可见回复或待处理的工具调用。
 首轮和每次追问都要检查，
 包括达到轮次上限的最后一次追问。续跑时可用 `--retry-failed` 重试。
+如果可见对话没有变化，仅更新元数据或将原记录复制到新会话 ID 下，
+都不能算作完成追问。新问题已记录时，助手可以给出与上次相同的回复。
 
-如果会话中最新助手回复的 `stopReason` 为 `length`、`error` 或 `aborted`，
-运行器会在模拟用户再次提问前停止对话。遇到 `dialogue_turn_length`、`dialogue_turn_error`
-或 `dialogue_turn_aborted` 时可重试该轮试验。`scripts/prompt_task.py`
+如果会话中最新助手回复的 `stopReason` 为 `length`、`error`、`aborted` 或 `toolUse`，
+运行器会在模拟用户再次提问前停止对话。即使只保留了文字，没有工具调用块，
+`toolUse` 仍表示该轮尚未完成。遇到 `dialogue_turn_length`、`dialogue_turn_error`、
+`dialogue_turn_aborted` 或 `dialogue_turn_toolUse` 时可重试该轮试验。`scripts/prompt_task.py`
 会提示没有收到回复。如果会话中已有更新的成功回复，仍以成功回复为准。
 
 C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回复数。
@@ -251,8 +255,8 @@ C 类任务的 `trace_end.user_agent_rounds` 记录实际发给 OpenClaw 的回�
 | `--trace-prefix` | `openclaw` | `claw-eval/traces/` 下单段 trace 目录名前缀（自动去首尾空白；禁止空白、路径分隔符、盘符前缀、控制字符或以 `.` 开头） |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
-| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。会在任务发现和 `--dry-run` 之前完成校验：展开开头的 `~`（要求主目录可用且非空白），保留字面前导/尾随空格及 `./~/...`，并拒绝空白值、控制字符、不存在路径、文件及非目录祖先。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
+| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用（会在任务发现及 `--dry-run` 之前校验）；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 省略所有筛选参数可运行全部任务。指定 `--tasks-dir`、`--tasks-file`、`--tasks-string`、
 `--prefix`、`--filter`、`--tag` 或 `--range` 时，参数值必须包含至少一个
@@ -396,6 +400,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 旧检查点没有该记录时，请在续跑前核对原模拟用户模型。即使同一任务有新试次，
 旧成绩也会保留模型未知的状态。
 
+如果检查点含有 `completed_runs`，其值必须等于筛选重试项和去重前的记录数。
+两者不一致时，请先恢复原始检查点再续跑，以免重复执行已完成的试次。
+没有该字段的旧检查点仍可使用。
+
 同一 trace 目录一次只能由一个批量评测写入。如果首次运行或另一次续跑仍在
 使用该目录，`--resume-from DIR` 会在读取检查点或启动 worker 之前以状态码 1
 退出。请等待当前评测退出后再重试，并使用支持加锁的文件系统。
@@ -460,7 +468,8 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 转换器按文件顺序向评分器输出消息，并按相同顺序确定最终答案和停止原因。
 
 末尾为空、仅含空白或仅含思考内容的助手消息不能清除失败状态，也不会在评分时
-取代可见答案。原轨迹保留这些消息、轮次和 token 计数。评分器不会越过新的用户
+取代可见答案。原轨迹保留这些消息、轮次和 token 计数。迟到的工具结果即使
+紧邻空消息，也会保留在评分历史中，不会遮住答案。评分器不会越过新的用户
 提问或工具调用去取更早的答案。
 
 按轨迹顺序，如果最后一条有效助手消息的 `stopReason` 为 `length`、`aborted`、`error`
@@ -500,6 +509,9 @@ Gmail 清单中是否有已舍弃分支的写入。当前分支保存的草稿�
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+评分器会在读取快照或创建临时目录前校验 `--trace`、`--task-yaml`、`--env-snapshot` 和
+`--task-snapshot`（仅主目录可用时展开前导 `~`，将 `./~/...` 锚定到当前目录，保留字面空格和
+POSIX 尾随 `\`，并拒绝空白值、控制字符、目录、非目录父路径及非 JSON 对象的 `--env-snapshot`）。
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
 重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
 
@@ -522,10 +534,12 @@ ClawEval 原生运行器在智能体执行异常时也会写入 `trace_end`。�
 尝试记为 `grader_rc_75`，并保留并发写入方的结果。请等其他写入结束后，
 用当前 trace 和对应的评测数据重试。
 
-评分器退出后，若原始 trace 有 `trace_id`，运行器会核对该编号。评分器正常
-退出后，如果文件被另一轮试验替换，或无法读到评分结果，运行器会报告
-`grader_result_unavailable`，并丢弃其他试验的成绩和 token 用量。恢复批次时
-可用 `--retry-failed` 重试。对同一份 trace 重新评分仍共用原编号。
+运行器为每次评分分配独立的 `grading_attempt_id`。评分器退出后，运行器核对
+`grading_result` 中的该编号，以及原始轨迹中已有的 `trace_id`。即使是同一份
+轨迹，如果其他评分进程替换了结果，运行器也会丢弃对方的分数和 token 用量。
+未找到匹配结果时，正常退出会报告 `grader_result_unavailable`，异常退出则保留
+退出码错误。等其他进程写入结束后，恢复批次时可用 `--retry-failed` 重试。
+旧轨迹和单独重评都无需提供评分编号。
 
 如果任务声明了 `env_snapshot_commands`，请追加 `--env-snapshot PATH`，
 指向该次试验保存的 `env_snapshot.json`。trace 本身不包含命令的执行结果。
@@ -614,7 +628,7 @@ python scripts/compare_batch_results.py \
 
 两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
 或超范围评分会明确报错。非零评分必须在 Python 浮点数范围内，且转换后仍然非零。
-三个路径参数都必须指向文件。以 `/`、`/.` 或 `/..` 结尾的路径会在读写文件前报错。
+三个路径参数都必须指向文件，仅在主目录可用时展开开头的 `~`（保留字面空格与 `./~/...`），并在读写任何文件前拒绝空白、控制字符、目录形式或非目录父路径。
 在 Windows 上，普通路径的文件名若以空格或点结尾，命令也会拒绝该路径，
 以免系统去掉末尾字符后读写另一个文件。显式使用 `\\?\` 前缀的路径保留原文件名。
 不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
@@ -688,6 +702,9 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 HTTP 4xx 和 5xx 状态写入 `tool_dispatch.response_status`。连接失败按
 500 记录，工具仍返回原始文本。HTTP 200 响应不会仅因包含 `error` 字段
 就被判定为调用失败。
+对于 `gmail_get_message`、`notes_get` 等查询，如果固定版本的模拟服务
+只返回与请求 ID 完全匹配的记录不存在错误，首次评分和重新评分都会把
+这次查询计为失败。后续查询成功仍可获得恢复分。轨迹保留原始 HTTP 响应。
 对 `web_fetch`，首次评分和重新评分都会读取 JSON 结果文本中的页面
 `status_code`，找不到的页面不会再获得成功读取的分数。轨迹保留原始文本
 和 HTTP 状态码。
@@ -738,6 +755,11 @@ HTTP 代理。请将 `openclaw.json` 中的 `gateway.port` 设为 1 至 65535 �
 `mcporter --config run.json call lookup` 和
 `mcporter call --config run.json lookup` 现在生成相同的工具记录，
 并执行相同的分支检查。请在评分前重新转换受影响的会话。
+
+对于任务已声明的工具，省略 `call` 的 `mcporter claw-eval-demo.lookup query:test`
+也会计入调用。独立的帮助参数（`--help`、`-h` 或 `help`）只显示用法，
+不计入工具调用，轨迹仍保留原始 exec 记录。`query:help` 和 `--query help`
+都会把字符串 `help` 传给工具。遇到 `--` 后不再识别帮助参数。
 
 单独执行 `mcporter call` 时，如果 OpenClaw 报告执行失败或返回非零整数退出码，
 转换器会将原本判为成功的虚拟工具调用记为 500，保留原始 exec 记录。
@@ -840,10 +862,10 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/task_index_map.py` | 输出与 `discover_tasks --prefix` + `--range` 对齐的 1-based 任务索引表 |
 | `scripts/debug_task.py` | 单任务交互式调试，输出详细信息（自动裁剪并展开任务路径与 `--config` 的 `~`，校验 `task_id` 与 `--config`，并限制裸任务名查找不越出 `claw-eval/tasks/`） |
-| `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
-| `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
-| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
-| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
+| `scripts/analyze.py` | 分析批量 trace 产物。在读取配置或扫描目录前先校验 `--config`、`--output-dir` 及非空目录参数（含 `~` 主目录检查、Unicode `Cc` 控制字符、`./~/...` 锚定与目标/父路径类型）。归档目录没有原始 JSONL trace 时，无需评判模型凭据即可重建汇总。 |
+| `scripts/summarize_results.py` | 汇总批次结果。在读盘前先校验 `--input`、`--config`、`--report-dir` 与 `--output`（拒绝空白、控制字符、主目录不可用时的 `~`、尾随平台路径分隔符及无效目标/父路径），CLI I/O 错误不输出原始回溯。使用 `--config` 时，相对 `defaults.trace_dir`（默认 `traces`）以 YAML 所在目录为准。 |
+| `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件，并在扫描或写入前校验 `--root`/`--run`/`--csv` 路径（含 `~`、控制字符与非目录父路径） |
+| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果，并在读写前校验 `--baseline`/`--candidate`/`--output` 路径 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告（支持对 `--config` 与目录参数展开 `~`，拒绝空白/目录/无效 `--config`，并在扫描轨迹或写入报告前校验 `--trace-dir`/`--output-dir`） |
 | `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复（在加载任务或检查网关前校验 `--config` / `OPENCLAW_CONFIG`，拒绝空白、控制字符、目录、非目录父路径及主目录不可用时的 `~` 展开，同时保留字面空格和 `./~/...`） |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
@@ -892,8 +914,13 @@ CSV 仍保留可读记录的计数。
 如果轨迹中有多条 `trace_end` 记录，脚本会检查每条记录提供的计数。
 重复记录正确的计数不影响结果。后续记录无法掩盖无效计数或与消息合计值不符的计数。
 
-使用 `scripts/compare_session_trace_tokens.py --csv` 时，请指定单独的输出文件。
-如果目标是选中的会话或轨迹文件，即使通过硬链接或符号链接指向该文件，
+如果批次在第二次归档失败后保留了工作进程的首份副本，请将 `session_map.json`
+与批次目录一起保存。`scripts/compare_session_trace_tokens.py` 优先匹配同名文件，
+再根据映射中的相对路径配对同一任务、同一次试验剩余的会话和轨迹。映射有歧义时
+仍会分别报告缺失。
+
+使用 `--csv` 时，请指定单独的输出文件。
+如果目标是选中的会话、轨迹或会话映射文件，即使通过硬链接或符号链接指向该文件，
 命令也会报错退出并保留原始内容。
 
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
@@ -1017,8 +1044,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 如果有任务缺少试验明细，分析脚本仍会核对通过指标，但会跳过 `avg_score` 的重算。
 任务均分经过舍入，无法还原计算整批分数时用的精确均值。
 
-请保留 `batch_results.json` 中的原始任务顺序。脚本与运行器都会按文件顺序累加未经舍入的
-任务均分，跳过没有有效试验的任务，最后将总平均分保留四位小数。调整顺序可能改变最后一位小数。
+新汇总还会记录 `"task_mean_sum": "fsum"`。运行器和分析脚本使用 `math.fsum`
+累加未经舍入的任务均分，避免评分完成顺序影响整批分数。两者都跳过没有有效试验的任务，
+最后将总平均分保留四位小数。对于缺少该字段的旧汇总，请保留 `batch_results.json`
+中的原始任务顺序。即使有 `trial_score_sum`，旧版仍按文件顺序逐项累加任务均分。
 
 当运行器的汇总含有 `trials_per_task`、`mean_pass_at_1` 和 `total_wall_time_s`，
 且每次试验都记录了 `wall_time_s` 时，分析工具还会核对总耗时。

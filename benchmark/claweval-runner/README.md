@@ -64,8 +64,10 @@ key twice, for example two top-level `agents` sections, because a rewrite would
 keep only the last one. Merge the entries or remove the one you do not need. The
 error does not name the key; many editors highlight duplicate JSON keys.
 When resolving `--config`, `OPENCLAW_CONFIG`, or the default `~/.openclaw/openclaw.json`,
-the script rejects blank explicit paths, NUL bytes, and leading `~` expansion when no
-non-blank home directory is available, while preserving literal spaces and `./~/...` paths.
+the script rejects blank explicit paths, Unicode `Cc` control characters, trailing
+platform path separators, directories, non-directory ancestors, and leading `~`
+expansion when no non-blank, control-free home directory is available, while preserving
+literal spaces and `./~/...` paths (anchored to the current directory).
 
 `ce-runner` follows the same rules when it registers or removes task tools. It
 does not start a task with such a config, and cleanup logs an error and keeps
@@ -93,10 +95,11 @@ containers and directories, then exits with 2. Without `--fix`, the script only
 reads the config and accepts such a file.
 
 Both `scripts/setup_env.py` and `scripts/check_openclaw_env.py` reject a blank
-or whitespace-only `--config` / `-c` value, NUL bytes in `--config`, a
-directory `--config` in full setup, and `~/...` or default config resolution
-when the home directory is blank or unavailable (exit status 2 before setup or
-cleanup). Omit `--config` to use `$OPENCLAW_CONFIG` (preserving literal spaces)
+or whitespace-only `--config` / `-c` value, Unicode `Cc` control characters,
+trailing platform path separators, directory or non-directory-ancestor `--config`
+targets, and `~/...` or default config resolution when the home directory is
+blank, control-containing, or unavailable (exit status 2 before setup, probing,
+or cleanup). Omit `--config` to use `$OPENCLAW_CONFIG` (preserving literal spaces)
 or `~/.openclaw/openclaw.json`; literal `./~/...` paths stay anchored to the
 current directory instead of expanding into `$HOME`.
 
@@ -127,7 +130,7 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 ```
 
 When `--base-url`, `--model-id`, or `--judge-model-id` is omitted (or blank), `scripts/configure_model.py` falls back to `MODEL_BASE_URL`, `MODEL_ID`, and `JUDGE_MODEL_ID` before using the static defaults; explicit CLI flags take precedence.
-`--config-dir` rejects blank values, NUL bytes, existing non-directory paths, and leading `~` paths when no non-blank home directory is available, while preserving literal spaces and `./~/...` paths.
+`--config-dir` rejects blank values, Unicode `Cc` control characters, existing non-directory paths, non-directory ancestors, and leading `~` paths when no non-blank, control-free home directory is available before prompting or writing, while preserving literal spaces and `./~/...` paths.
 
 If several config names in the directory are symlinks to the same file, for
 example `config_general.yaml -> config.yaml`, the script updates that file once
@@ -230,9 +233,10 @@ transcript stops the dialogue with `session_file_missing` before grading.
 The runner never substitutes another recently written file on a follow-up.
 
 On initial and follow-up CLI turns, OpenClaw can report a length limit,
-abort or error in its JSON result even when the process exits with code zero.
-The runner skips grading and reports `cli_turn_length`, `cli_turn_aborted`
-or `cli_turn_error`. Diagnostic lines around the JSON reply do not hide
+abort, error or pending tool call in its JSON result even when the process
+exits with code zero. The runner skips grading and reports `cli_turn_length`,
+`cli_turn_aborted`, `cli_turn_error` or `cli_turn_toolUse` respectively.
+Diagnostic lines around the JSON reply do not hide
 its outcome or session ID. If the CLI emits no usable JSON, the runner
 still checks the transcript for changes.
 
@@ -265,11 +269,16 @@ and thinking-only assistant messages do not answer a prompt or replace a
 visible reply or pending tool call in the same turn. The runner checks
 the first turn and each follow-up, including the last allowed round.
 It skips grading so `--retry-failed` can rerun the trial.
+A metadata update or a copy under a new session ID cannot complete
+a follow-up if the visible conversation is unchanged. The same answer
+to a newly recorded question still counts as a reply.
 
 If the latest assistant reply in the transcript ends with `stopReason`
-`length`, `error` or `aborted`, the live dialogue stops before another
-simulated user turn. Retry the trial on `dialogue_turn_length`,
-`dialogue_turn_error` or `dialogue_turn_aborted`.
+`length`, `error`, `aborted` or `toolUse`, the live dialogue stops before
+another simulated user turn. A pending tool request can include text
+even if there is no tool call block. Retry the trial on
+`dialogue_turn_length`, `dialogue_turn_error`, `dialogue_turn_aborted`
+or `dialogue_turn_toolUse`.
 `scripts/prompt_task.py` reports no response for that turn. A later
 successful reply already in the transcript still counts.
 
@@ -297,8 +306,8 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trace-prefix` | `openclaw` | Single-segment prefix for trace directory name under `claw-eval/traces/` (trimmed; no blanks, path separators, drive prefixes, control characters, or leading dots) |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
-| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
-| `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Validated before task discovery and `--dry-run`: expands leading `~` (requires an available non-blank home directory), preserves literal leading/trailing spaces and `./~/...`, and rejects blank values, control characters, missing paths, files, and non-directory ancestors. Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
+| `--retry-failed` | false | Requires `--resume-from DIR` (validated before task discovery, including `--dry-run`); retains non-errored trials and re-runs errored and unattempted trials |
 
 Omit all selectors to run the full batch. If supplied, `--tasks-dir`, `--tasks-file`,
 `--tasks-string`, `--prefix`, `--filter`, `--tag` and `--range` must contain
@@ -476,6 +485,11 @@ You can switch simulators when only ordinary tasks or execution errors remain.
 Check older results manually before resuming. Grades without a recorded
 simulator stay unidentified after a retry, even alongside new grades.
 
+If the checkpoint contains `completed_runs`, it must match the number of
+entries before retry filtering or deduplication. On a mismatch, restore
+the original checkpoint before resuming to avoid repeating completed work.
+Older checkpoints without the count remain usable.
+
 Only one batch can write to a trace directory at a time. If a new run or
 another resume is still using the directory, `--resume-from DIR` exits
 with status 1 before loading its checkpoint or starting workers. Wait for
@@ -561,8 +575,10 @@ sent to the grader, the final answer and the stop reason.
 
 Trailing empty, whitespace-only or thinking-only assistant rows cannot
 clear a failed turn or replace the visible answer when grading. The trace
-keeps these rows and their turn and token counts. The grader never looks
-past a new prompt or a tool call to recover an answer.
+keeps these rows and their turn and token counts. A late tool result
+remains in the grading history, even when it arrives next to an empty
+row. The grader never looks past a new prompt or a tool call to recover
+an answer.
 
 If the last substantive assistant turn in trace order has `stopReason` set to `length`,
 `aborted`, `error` or `toolUse`, conversion stops without replacing the trace.
@@ -617,7 +633,12 @@ two tasks pass one and two of their two trials, respectively, the single-attempt
 estimate is 75% while both tasks pass at least once.
 
 When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
-the task YAML must match the `task_id` in the trace header. A mismatch reports
+the grader validates `--trace`, `--task-yaml`, `--env-snapshot`, and `--task-snapshot`
+before reading snapshot JSON or creating temp directories (expanding leading `~` only
+when home is available, anchoring `./~/...` to `cwd`, preserving literal spaces and
+POSIX trailing `\`, rejecting blank values, control characters, directories,
+non-directory ancestors, and non-object `--env-snapshot` payloads). The task YAML
+must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
@@ -645,11 +666,14 @@ exits with status 75. The runner reports `grader_rc_75` for that attempt
 and leaves the concurrent writer's result in place. Wait for other writers
 to finish, then retry with the current trace and its matching evidence.
 
-After the grader exits, the runner checks the original `trace_id` when
-available. If another trial replaces the trace or no result can be read
-after a successful exit, the runner reports `grader_result_unavailable`.
-It ignores the other trial's grade and token counts. Use `--retry-failed`
-when resuming the batch. Separate regrades of the same trace share its ID.
+The runner assigns each grader invocation a fresh `grading_attempt_id`.
+After the grader exits, the runner checks that ID on `grading_result` and
+the original `trace_id` when available. If another grader replaces the
+result, even for the same trace, the runner discards the foreign score and
+token counts. A successful exit without a matching result reports
+`grader_result_unavailable`. A failed exit without one retains its exit
+error. Resume with `--retry-failed` after other writers finish. Older
+traces and standalone regrades need no attempt ID as input.
 
 For tasks with `env_snapshot_commands`, add `--env-snapshot PATH` and use
 the `env_snapshot.json` saved for that trial. The trace alone does not
@@ -763,8 +787,10 @@ do not override an otherwise completed task outcome.
 Both inputs are fully read and validated before output: duplicate/empty IDs,
 invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
 Nonzero scores must fit the range of a Python float without rounding to zero.
-All three paths must name files. A path that ends in `/`, `/.` or `/..` is
-rejected before any file is read or written.
+All three paths must name files, expand leading `~` only when a usable home
+directory is available (keeping literal spaces and `./~/...`), and reject blank,
+control-character, directory-style, or non-directory-ancestor paths before any
+file is read or written.
 On Windows, ordinary file names ending in a space or dot are also rejected
 because Windows can redirect them to a different file. Explicit `\\?\` paths
 retain their literal names.
@@ -842,6 +868,10 @@ For native mock calls, the converted trace records HTTP 4xx and 5xx failures
 in `tool_dispatch.response_status` when OpenClaw retains the MCP error details.
 A connection failure counts as 500. The tool still returns the original text.
 An HTTP 200 response with an `error` field alone remains a successful dispatch.
+For record lookups such as `gmail_get_message` and `notes_get`, the pinned
+mock can return only a “not found” error naming the requested ID. Grading
+and regrading count that exact reply as a failed read. A later successful
+lookup can still earn recovery credit. The trace keeps the HTTP response.
 For `web_fetch`, grading and regrading also read the page's `status_code`
 from the JSON result text. A missing page no longer earns credit for a
 successful fetch. The trace keeps the original text and HTTP status.
@@ -900,6 +930,12 @@ Global options such as `--config` can appear before or after `call`.
 For example, `mcporter --config run.json call lookup` and
 `mcporter call --config run.json lookup` now produce the same tool record
 and use the same branch checks. Reconvert affected sessions before grading.
+
+For a declared tool, `mcporter claw-eval-demo.lookup query:test` also
+counts as a call without the `call` keyword. A separate help argument
+(`--help`, `-h` or `help`) displays usage and earns no tool credit.
+The original exec stays in the trace. Both `query:help` and `--query help`
+pass the string `help` to the tool. Help detection stops at `--`.
 
 For a standalone `mcporter call`, a failed OpenClaw exec or a nonzero integer
 exit code changes an otherwise successful virtual tool dispatch to status 500.
@@ -1013,10 +1049,10 @@ and preserves its metadata/grouping/order.
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/task_index_map.py` | Print 1-based task index mapping matching `discover_tasks --prefix` + `--range` |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output (trims and `~`-expands task/`--config` paths, rejects blank/invalid `task_id` or `--config`, and keeps bare-name lookups inside `claw-eval/tasks/`) |
-| `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
-| `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
-| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
-| `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV |
+| `scripts/analyze.py` | Analyze batch trace artifacts. Validates `--config`, `--output-dir`, and non-blank directory overrides up front (`~` home check, Unicode `Cc` control characters, `./~/...` anchoring, and target/ancestor types). With no raw JSONL traces, rebuilds summaries without judge credentials. |
+| `scripts/summarize_results.py` | Summarize batch results. Validates `--input`, `--config`, `--report-dir`, and `--output` up front (blank/control-char/unavailable-home `~`/trailing-separator/target checks before reading inputs) and reports CLI I/O errors cleanly. With `--config`, relative `defaults.trace_dir` (default: `traces`) resolves from the YAML directory. |
+| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records, validating `--root`/`--run`/`--csv` paths (including `~`, control chars, and non-directory ancestors) before scanning or writing |
+| `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV, validating `--baseline`/`--candidate`/`--output` paths before reading or writing |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports (`~`-expands `--config` and directory paths, rejects blank/directory/malformed `--config`, and validates `--trace-dir`/`--output-dir` before scanning or writing) |
 | `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply (validates `--config` / `OPENCLAW_CONFIG` before task loading or gateway checks, rejecting blank, control-character, directory, non-directory-ancestor, or unavailable-home `~` paths while preserving literal spaces and `./~/...`) |
 | `scripts/check_api_key.py` | Test API key connectivity |
@@ -1076,9 +1112,14 @@ If a trace contains several `trace_end` records, the audit checks every
 supplied count. Repeating a correct count is harmless. A later record
 cannot hide an invalid count or a mismatch with the message totals.
 
-For `scripts/compare_session_trace_tokens.py --csv`, choose a separate output
-file. If the destination is a selected session or trace, even through a hard
-link or symlink, the command exits with an error and preserves the input.
+If a batch keeps the worker's original copy after the second archive copy
+fails, keep `session_map.json` with the run. `scripts/compare_session_trace_tokens.py`
+uses its relative paths to match otherwise unpaired files for the same task
+and trial. Same-stem pairs take precedence. Ambiguous links stay unpaired.
+
+For `--csv`, choose a separate output file. If the destination is a selected
+session, trace or session map, even through a hard link or symlink, the
+command exits with an error and preserves the input.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.
@@ -1232,10 +1273,13 @@ If a task has no trial rows, the analyzer still checks the pass metrics
 but skips recomputing `avg_score`. A task's rounded average cannot recover
 the exact mean used in the batch score.
 
-Keep the original task order
-in `batch_results.json`. Like the runner, the script adds unrounded task
-means in file order, skips tasks with no valid trials and rounds the
-final average to four decimal places. Reordering can change the last digit.
+New summaries also record `"task_mean_sum": "fsum"`. The runner and
+analyzer use `math.fsum` across unrounded task means so grader completion
+order does not change the batch score. They skip tasks with no valid
+trials and round the final average to four decimal places. Keep the
+original order in `batch_results.json` for older summaries without this
+field. Their averages used sequential addition in file order, even when
+`trial_score_sum` was present.
 
 For runner summaries with `trials_per_task` and `mean_pass_at_1`, the
 analyzer also checks `total_wall_time_s` when present and every trial

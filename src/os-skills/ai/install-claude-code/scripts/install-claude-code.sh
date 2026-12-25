@@ -95,6 +95,19 @@ parse_args() {
 # --- Helpers ---
 command_exists() { command -v "$1" &>/dev/null; }
 
+validate_home_dir() {
+  if [ -z "${HOME:-}" ]; then
+    printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+  fi
+  case "$HOME" in
+    /*) ;;
+    *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+  esac
+  if [ ! -d "$HOME" ]; then
+    printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+  fi
+}
+
 node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
@@ -106,6 +119,14 @@ node_version_ok() {
 
 ensure_path() {
   local dir="$1"
+  case "$dir" in
+    /*) ;;
+    *) warn "Refusing to add a non-absolute PATH entry to $HOME/.bashrc"; return 0 ;;
+  esac
+  if printf '%s' "$dir" | grep -q '["$`\\]' || [[ "$dir" == *$'\n'* ]]; then
+    warn "Refusing to add an unsafe PATH entry to $HOME/.bashrc"
+    return 0
+  fi
   if [[ ":$PATH:" != *":$dir:"* ]]; then
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
@@ -258,14 +279,22 @@ check_alinux() {
 
 install_sys_deps() {
   info "Checking system prerequisites..."
-  local manager="" pkg status
+  local manager="" pkg status query native_arch=""
   local pkgs_to_install=() elevate=()
 
   if command_exists apt-get && command_exists dpkg-query; then
     manager=apt-get
+    if command_exists dpkg; then
+      native_arch=$(dpkg --print-architecture 2>/dev/null) || native_arch=""
+    fi
     for pkg in curl git tar gzip libc6 libstdc++6; do
+      # Unqualified Multi-Arch: same queries return one row per architecture.
+      query=$pkg
+      if [[ -n "$native_arch" && ( "$pkg" == libc6 || "$pkg" == libstdc++6 ) ]]; then
+        query="$pkg:$native_arch"
+      fi
       # A hold changes the requested action, not the installed state.
-      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$pkg" 2>/dev/null) ||
+      if ! status=$(dpkg-query -W -f='${db:Status-Eflag} ${db:Status-Status}\n' "$query" 2>/dev/null) ||
          [[ "$status" != "ok installed" ]]; then
         pkgs_to_install+=("$pkg")
       fi
@@ -376,6 +405,10 @@ try_npm_install() {
     elif [[ "$npm_prefix" == "$custom_prefix" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
       # A rerun in a non-interactive shell may not have sourced .bashrc.
       export PATH="$npm_prefix/bin:$PATH"
+    elif [[ -n "$npm_prefix" && "$npm_prefix" != "/" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+      # A user-configured prefix such as ~/.local is not on PATH yet: persist
+      # it so new shells can run the claude binary just installed there.
+      ensure_path "$npm_prefix/bin"
     fi
     ok "Claude Code installed via npm."
     return 0
@@ -633,6 +666,66 @@ try_nvm_install() {
 # =============================================================================
 # Configuration
 # =============================================================================
+api_key_has_control_chars() {
+  local key="$1"
+  (
+    export LC_ALL=C
+    if [[ "$key" == *[[:cntrl:]]* ]]; then
+      exit 0
+    fi
+    # UTF-8 C1 control characters U+0080..U+009F encode as 0xC2 followed by
+    # 0x80..0x9F. In valid UTF-8, 0xC2 is only ever a 2-byte lead byte, so
+    # scanning for that exact byte pair cannot false-positive on printable UTF-8.
+    rest="$key"
+    while [[ "$rest" == *$'\xc2'* ]]; do
+      rest="${rest#*$'\xc2'}"
+      case "$rest" in
+        $'\x80'*|$'\x81'*|$'\x82'*|$'\x83'*|$'\x84'*|$'\x85'*|$'\x86'*|$'\x87'*|\
+        $'\x88'*|$'\x89'*|$'\x8a'*|$'\x8b'*|$'\x8c'*|$'\x8d'*|$'\x8e'*|$'\x8f'*|\
+        $'\x90'*|$'\x91'*|$'\x92'*|$'\x93'*|$'\x94'*|$'\x95'*|$'\x96'*|$'\x97'*|\
+        $'\x98'*|$'\x99'*|$'\x9a'*|$'\x9b'*|$'\x9c'*|$'\x9d'*|$'\x9e'*|$'\x9f'*)
+          exit 0
+          ;;
+      esac
+    done
+    exit 1
+  )
+}
+
+api_key_is_blank() {
+  local key="$1"
+  (
+    export LC_ALL=C
+    # Strip ASCII whitespace and UTF-8 encodings of Unicode whitespace plus
+    # BOM (U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F,
+    # U+3000, U+FEFF) from the front; if nothing remains, the key is blank.
+    trimmed="$key"
+    while [[ -n "$trimmed" ]]; do
+      case "$trimmed" in
+        [[:space:]]*)
+          trimmed="${trimmed:1}"
+          ;;
+        $'\xc2'$'\xa0'*)
+          trimmed="${trimmed:2}"
+          ;;
+        $'\xe1'$'\x9a'$'\x80'*|\
+        $'\xe2'$'\x80'$'\x80'*|$'\xe2'$'\x80'$'\x81'*|$'\xe2'$'\x80'$'\x82'*|\
+        $'\xe2'$'\x80'$'\x83'*|$'\xe2'$'\x80'$'\x84'*|$'\xe2'$'\x80'$'\x85'*|\
+        $'\xe2'$'\x80'$'\x86'*|$'\xe2'$'\x80'$'\x87'*|$'\xe2'$'\x80'$'\x88'*|\
+        $'\xe2'$'\x80'$'\x89'*|$'\xe2'$'\x80'$'\x8a'*|\
+        $'\xe2'$'\x80'$'\xa8'*|$'\xe2'$'\x80'$'\xa9'*|$'\xe2'$'\x80'$'\xaf'*|\
+        $'\xe2'$'\x81'$'\x9f'*|$'\xe3'$'\x80'$'\x80'*|$'\xef'$'\xbb'$'\xbf'*)
+          trimmed="${trimmed:3}"
+          ;;
+        *)
+          exit 1
+          ;;
+      esac
+    done
+    exit 0
+  )
+}
+
 write_config() {
   local api_key="${CLAUDE_API_KEY:-}"
 
@@ -652,6 +745,24 @@ write_config() {
     return 0
   fi
 
+  local settings_file="$HOME/.claude/settings.json"
+
+  # Reject control characters and whitespace-only keys before creating ~/.claude
+  # or branching on python3: writing either produces a broken ANTHROPIC_AUTH_TOKEN
+  # (invalid HTTP header value or blank token) and would rotate a working config.
+  if api_key_has_control_chars "$api_key"; then
+    CONFIG_WRITE_FAILED=true
+    warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
+    warn "Remove newlines, tabs, or other control characters from the key, then re-run --config."
+    return 0
+  fi
+  if api_key_is_blank "$api_key"; then
+    CONFIG_WRITE_FAILED=true
+    warn "CLAUDE_API_KEY is blank (whitespace-only) — leaving $settings_file untouched."
+    warn "Provide a non-empty API key, then re-run --config."
+    return 0
+  fi
+
   # A regular file at ~/.claude (or an unwritable HOME) makes mkdir fail;
   # under `set -e` that used to abort the whole install before the tokenless
   # step and the final banner. Report it like the other configuration
@@ -661,7 +772,6 @@ write_config() {
     err "$HOME/.claude could not be created (not a usable directory) — leaving the API configuration unwritten."
     return 0
   fi
-  local settings_file="$HOME/.claude/settings.json"
 
   # The four keys go into the document the user already has, not over it: this
   # file carries their permissions, hooks and status line, and "Also write ..."
@@ -681,15 +791,7 @@ write_config() {
       fi
       return 0
     fi
-    # Nothing to merge into: escape the key so the document stays parseable.
-    # A control character has no hand-written JSON escape here, and writing a
-    # document Claude Code rejects is the defect this script exists to fix.
-    if [[ "$api_key" == *[[:cntrl:]]* ]]; then
-      CONFIG_WRITE_FAILED=true
-      warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
-      warn "Install python3, or set the key by hand, then re-run --config."
-      return 0
-    fi
+    # Nothing to merge into: escape `"` and `\` so the document stays parseable.
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
     # Stage privately (umask 077 + mktemp) and rename into place so the
@@ -752,7 +854,17 @@ path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
 # The key travels in the environment, not in argv: /proc/<pid>/cmdline is
 # world-readable, while /proc/<pid>/environ is restricted to the same user.
-api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
+# Read raw UTF-8 bytes when available so LC_ALL=C without locale coercion still
+# decodes Unicode whitespace/C1 controls instead of surrogate-escaping them.
+raw_api_key = os.environb.get(b"CLAUDE_SETTINGS_API_KEY") if hasattr(os, "environb") else None
+if raw_api_key is not None:
+    try:
+        api_key = raw_api_key.decode("utf-8")
+    except UnicodeDecodeError:
+        print("CLAUDE_API_KEY is not valid UTF-8", file=sys.stderr)
+        sys.exit(4)
+else:
+    api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
 def publish_backup(staging, target):
@@ -866,6 +978,12 @@ def _validate_unicode(document):
 
 
 def merge():
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in api_key):
+        print("CLAUDE_API_KEY contains control characters", file=sys.stderr)
+        sys.exit(4)
+    if not api_key or all(ch.isspace() or ch == "\ufeff" for ch in api_key):
+        print("CLAUDE_API_KEY is blank (whitespace-only)", file=sys.stderr)
+        sys.exit(4)
     raw_existing = None
     try:
         info = os.stat(path)
@@ -974,6 +1092,7 @@ PYEOF
   case "$merge_rc" in
     0) ok "Configuration written to $settings_file" ;;
     3) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
+    4) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — CLAUDE_API_KEY is invalid." ;;
     *) CONFIG_WRITE_FAILED=true; err "Failed to update $settings_file (python3 exited $merge_rc)"; return 0 ;;
   esac
 }
@@ -1038,6 +1157,7 @@ install_tokenless_plugin() {
 # =============================================================================
 main() {
   parse_args "$@"
+  validate_home_dir
 
   echo ""
   echo "============================================"
@@ -1071,6 +1191,7 @@ main() {
   local claude_path
   claude_path=$(command -v claude || true)
   if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+    ensure_path "$HOME/.local/bin"
     claude_path="$HOME/.local/bin/claude"
   fi
   if [[ -n "$claude_path" ]]; then

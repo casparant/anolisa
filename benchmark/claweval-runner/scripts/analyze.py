@@ -68,7 +68,13 @@ from report_formatting import (
     validate_pass_flags,
 )
 
-from report_paths import find_latest_batch_dir
+from report_paths import (
+    expand_report_path,
+    find_latest_batch_dir,
+    has_non_space_control_chars,
+    validate_dir_target,
+    validate_file_target,
+)
 from generate_trial_reports import (
     build_failure_prompt,
     infer_failure_reason,
@@ -146,6 +152,20 @@ def _trial_files(directory: Path):
     )
 
 
+def _report_metadata(task: dict) -> dict:
+    """Keep YAML-only objects out of both the cache key and the report."""
+    metadata = {}
+    for key, value in task.items():
+        if key in ("task_name", "category", "judge_rubric") and not isinstance(value, str):
+            value = ""
+        try:
+            json.dumps(value, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            value = []
+        metadata[key] = value
+    return metadata
+
+
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str):
     """Generate per-trial JSON reports. Returns count of processed files."""
@@ -170,7 +190,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
     for i, trace_path in enumerate(trace_files, 1):
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
-        task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
+        task_info = _report_metadata(
+            load_task_info(task_id, tasks_dir, selected=task_info_by_id)
+        )
         try:
             grading, trace_end = load_grading_result(trace_path)
         except (ConflictingTraceId, DuplicateTraceField) as exc:
@@ -332,24 +354,30 @@ def _check_runner_means(
         if summary["trial_score_sum"] != "fsum":
             raise ValueError("unknown trial_score_sum in batch_summary.json")
         trial_sum = math.fsum
+    if "task_mean_sum" in summary and summary["task_mean_sum"] != "fsum":
+        raise ValueError("unknown task_mean_sum in batch_summary.json")
     # Pass counters can determine the exact pass rate without revealing
     # a missing task's unrounded score. Never average just the retained tasks.
     if sum(len(group) for group in groups) != attempts:
         if not _finite_number(summary["avg_score"]):
             raise ValueError("avg_score must be a finite number")
         return
-    # Match batch_runner's sequential addition in result order. Using
-    # sum() across tasks can change the last digit after rounding.
-    score_sum = 0.0
-    finished_tasks = 0
+    task_means = []
     for group in groups:
         scores = [trial.get("task_score") for trial in group if not trial.get("error")]
         if any(type(score) not in (int, float) for score in scores):
             return  # A partial archive cannot establish the score.
         if scores:
-            score_sum += trial_sum(scores) / len(scores)
-            finished_tasks += 1
-    expected = round(score_sum / finished_tasks, 4) if finished_tasks else 0.0
+            task_means.append(trial_sum(scores) / len(scores))
+    if "task_mean_sum" in summary:
+        score_sum = math.fsum(task_means)
+    else:
+        # Older runners used sequential addition even with trial_score_sum.
+        # Built-in sum can change the last digit on Python 3.12 and later.
+        score_sum = 0.0
+        for mean in task_means:
+            score_sum += mean
+    expected = round(score_sum / len(task_means), 4) if task_means else 0.0
     average = summary["avg_score"]
     if type(average) not in (int, float) or average != expected:
         raise ValueError("avg_score disagrees with batch_results.json")
@@ -680,7 +708,32 @@ Examples:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    settings = load_config(args.config, args)
+    try:
+        if args.config is not None:
+            config_path = expand_report_path(args.config, flag="--config")
+            validate_file_target(config_path, flag="--config", raw=args.config)
+            args.config = str(config_path)
+        for attr, flag in (("trace_dir", "--trace-dir"), ("tasks_dir", "--tasks-dir")):
+            raw_dir = getattr(args, attr)
+            if raw_dir is not None and (
+                raw_dir == "" or raw_dir.strip() or has_non_space_control_chars(raw_dir)
+            ):
+                resolved_dir = expand_report_path(raw_dir, flag=flag)
+                validate_dir_target(resolved_dir, flag=flag)
+                setattr(args, attr, str(resolved_dir))
+        if args.output_dir is not None:
+            output_base_path = expand_report_path(args.output_dir, flag="--output-dir")
+            validate_dir_target(output_base_path, flag="--output-dir")
+            output_base = str(output_base_path)
+        else:
+            output_base = "results"
+    except (ValueError, IsADirectoryError, NotADirectoryError) as error:
+        parser.error(str(error))
+
+    try:
+        settings = load_config(args.config, args)
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+        sys.exit(f"Error: {error}")
 
     # Resolve trace dir
     trace_dir = settings["trace_dir"]
@@ -744,7 +797,6 @@ Examples:
         sys.exit(f"Error: batch_summary.json: {error}. Check the batch before exporting.")
 
     # Setup output directory: use trace directory name under output_base
-    output_base = args.output_dir or "results"
     output_dir = os.path.join(output_base, trace_name)
 
     # Different archives can share a trace name. Without a source summary

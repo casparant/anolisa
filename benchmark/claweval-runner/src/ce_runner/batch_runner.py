@@ -56,6 +56,7 @@ from .batch_resume import (
     validate_resume_args,
     write_batch_checkpoint,
 )
+from .mcp_names import mock_mcp_name, sandbox_mcp_name
 from .infra import (check_gateway, cleanup_mock_services,
                     ensure_user_session_persistent, kill_mcp_bridges,
                     reap_orphan_agent_processes, restart_gateway,
@@ -301,16 +302,26 @@ def _collect_task_inputs(
 def _validate_chunk_worker_ids(
     chunk_tasks: list[str], yaml_to_task_id: dict[str, str]
 ) -> None:
-    """Reject worker-ID collisions among tasks registered in one chunk."""
+    """Reject worker-ID and effective MCP-key collisions within one chunk."""
     seen_worker_ids: dict[str, str] = {}
+    seen_mcp_keys: dict[str, str] = {}
     for task_yaml in chunk_tasks:
-        worker_id = task_agent_id(yaml_to_task_id[task_yaml])
+        task_id = yaml_to_task_id[task_yaml]
+        worker_id = task_agent_id(task_id)
         if worker_id in seen_worker_ids:
             raise ValueError(
                 f"Duplicate ClawEval worker ID {worker_id!r}: "
                 f"{seen_worker_ids[worker_id]} and {task_yaml}"
             )
         seen_worker_ids[worker_id] = task_yaml
+        for mcp_key in (mock_mcp_name(task_id), sandbox_mcp_name(task_id)):
+            normalized_key = mcp_key.lower()
+            if normalized_key in seen_mcp_keys:
+                raise ValueError(
+                    f"Duplicate effective MCP server key {mcp_key!r}: "
+                    f"{seen_mcp_keys[normalized_key]} and {task_yaml}"
+                )
+            seen_mcp_keys[normalized_key] = task_yaml
 
 
 def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
@@ -340,7 +351,7 @@ def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
 
 
 def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> None:
-    """Check the fields used by the final report before starting pending work."""
+    """Check fields used by the final report and session map before pending work."""
     fields = ["wall_time_s"]
     if trials == 1:
         fields.extend(("completion", "robustness", "communication", "safety"))
@@ -351,6 +362,12 @@ def _validate_retained_trials(entries: list[dict[str, Any]], trials: int) -> Non
         for key in ("passed", "task_score"):
             if key not in trial:
                 raise ValueError(f"{source}: missing {key}")
+        # The session map converts these paths to relative paths after the
+        # checkpoint and results have already been published.
+        for key in ("trace_file", "session_archive_file"):
+            path = trial.get(key)
+            if path is not None and not isinstance(path, str):
+                raise ValueError(f"{source}: expected a string or null for {key}")
         for key in fields:
             value = trial.get(key)
             try:
@@ -413,6 +430,14 @@ def _run_batch(
         )
     except ValueError as error:
         log(f"[ERROR] Invalid --sandbox-image: {error}")
+        sys.exit(1)
+
+    resume_from_arg = getattr(args, "resume_from", None)
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    try:
+        resume_dir = validate_resume_args(resume_from_arg, retry_failed)
+    except ValueError as error:
+        log(f"[ERROR] {error}")
         sys.exit(1)
 
     raw_tasks_dir = getattr(args, "tasks_dir", None)
@@ -539,14 +564,6 @@ def _run_batch(
             log(f"  {os.path.basename(task_dir)}")
         return
 
-    resume_from_arg = getattr(args, "resume_from", None)
-    retry_failed = bool(getattr(args, "retry_failed", False))
-    try:
-        resume_dir = validate_resume_args(resume_from_arg, retry_failed)
-    except ValueError as error:
-        log(f"[ERROR] {error}")
-        sys.exit(1)
-
     # Load config only after task selection so dry runs need no credentials.
     raw_config_path = config_path
     try:
@@ -632,6 +649,7 @@ def _run_batch(
                 retry_failed=retry_failed,
                 task_meta=task_meta,
                 judge_model=judge_config["model"],
+                model_id=model_config.get("model_id"),
             )
             _validate_retained_trials(retained_entries, trials)
         except (OSError, ValueError) as error:
@@ -918,6 +936,9 @@ def _run_batch(
             simulator = task_meta[task_id].get("user_agent_model")
             if simulator and not entry["error"]:
                 recorded_trial["user_agent_model"] = simulator
+            model_id = model_config.get("model_id")
+            if not entry["error"] and model_id:
+                recorded_trial["model_id"] = model_id
             with results_lock:
                 batch_results.append(recorded_trial)
             del grade_futures[fut]
@@ -1362,8 +1383,7 @@ def _finish_batch(
     tasks_with_pass = 0
     n_pass_hat_1 = 0
     n_errored = 0
-    score_sum = 0.0
-    finished_tasks = 0
+    task_means = []
 
     for score in scores.values():
         attempts = score.result["trials"]
@@ -1372,14 +1392,14 @@ def _finish_batch(
         if score.has_errors:
             n_errored += 1
         if score.mean is not None:
-            score_sum += score.mean
-            finished_tasks += 1
+            task_means.append(score.mean)
         if score.passes:
             tasks_with_pass += 1
         if score.passes == len(attempts):
             n_pass_hat_1 += 1
 
-    avg_score_final = score_sum / finished_tasks if finished_tasks > 0 else 0.0
+    # Graders can finish in any order. Sum unrounded means before rounding once.
+    avg_score_final = math.fsum(task_means) / len(task_means) if task_means else 0.0
 
     # Average per-task single-draw estimates, giving each task equal weight.
     mean_pass_at_1 = (
@@ -1405,6 +1425,7 @@ def _finish_batch(
                 "mean_pass_at_1": mean_pass_at_1,
                 "errored": n_errored,
                 "trial_score_sum": "fsum",
+                "task_mean_sum": "fsum",
                 "avg_score": round(avg_score_final, 4),
                 "total_wall_time_s": round(total_wall_time, 2),
             },

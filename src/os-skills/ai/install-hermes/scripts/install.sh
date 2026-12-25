@@ -16,7 +16,7 @@ BOLD='\033[1m'
 # Configuration
 REPO_URL_SSH="git@gitcode.com:GitHub_Trending/he/hermes-agent.git"
 REPO_URL_HTTPS="https://gitcode.com/GitHub_Trending/he/hermes-agent.git"
-export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+HERMES_HOME="${HERMES_HOME:-}"
 INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 PYTHON_VERSION="3.11"
 NODE_VERSION="22"
@@ -109,6 +109,22 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+validate_home_dir() {
+    if [ -z "${HOME:-}" ]; then
+        printf 'Error: HOME must be set and non-empty.\n' >&2; exit 1
+    fi
+    case "$HOME" in
+        /*) ;;
+        *) printf 'Error: HOME must be an absolute path: %s\n' "$HOME" >&2; exit 1 ;;
+    esac
+    if [ ! -d "$HOME" ]; then
+        printf 'Error: HOME is not a directory: %s\n' "$HOME" >&2; exit 1
+    fi
+}
+
+validate_home_dir
+export HERMES_HOME="${HERMES_HOME:-${HOME%/}/.hermes}"
 
 # Default the checkout under the selected HERMES_HOME unless overridden via
 # --dir or HERMES_INSTALL_DIR, and keep HERMES_HOME exported for child tools.
@@ -736,13 +752,16 @@ install_node() {
     fi
 
     if [ -n "$installed_ver" ]; then
-        mkdir -p "$HOME/.local/bin"
-        local tool
-        for tool in node npm npx; do
-            if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
-                log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
-            fi
-        done
+        if mkdir -p "$HOME/.local/bin" 2>/dev/null; then
+            local tool
+            for tool in node npm npx; do
+                if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+                    log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+                fi
+            done
+        else
+            log_warn "Could not create $HOME/.local/bin. Using the managed Node.js bin directory for setup."
+        fi
 
         export PATH="$node_dir/bin:$PATH"
         log_success "Node.js $installed_ver installed to ~/.hermes/node/"
@@ -993,6 +1012,9 @@ show_manual_install_hint() {
 VENV_DEPS_OK=false
 # Set when manifest changed but the optional retry marker could not be written.
 VENV_REFRESH_REQUIRED=false
+# Shell config files that provide ~/.local/bin after setup_path runs.
+HERMES_PATH_CONFIGS=()
+HERMES_PATH_ON_PATH=false
 
 can_reuse_venv() {
     # Never execute an interpreter through a symlinked venv component.
@@ -1395,6 +1417,8 @@ install_python_packages() {
 
 setup_path() {
     log_info "Setting up hermes command..."
+    HERMES_PATH_CONFIGS=()
+    HERMES_PATH_ON_PATH=false
 
     local command_link_dir
     local command_link_display_dir
@@ -1449,11 +1473,23 @@ setup_path() {
     fi
 
     # Create a user-facing shim for the hermes command.
-    mkdir -p "$command_link_dir"
+    if ! mkdir -p "$command_link_dir" 2>/dev/null; then
+        log_warn "Could not create $command_link_dir; hermes was not linked."
+        log_info "Fix the path and re-run this script to create the hermes command."
+        return 0
+    fi
+    if [ -d "$command_link_dir/hermes" ] && [ ! -L "$command_link_dir/hermes" ]; then
+        log_warn "Cannot link hermes: $command_link_dir/hermes is a directory."
+        log_info "Move it aside and re-run this script to create the hermes command."
+        return 0
+    fi
     if [ "$HERMES_BIN" -ef "$command_link_dir/hermes" ]; then
         log_info "hermes is already available at $command_link_display_dir/hermes"
     else
-        ln -sfn "$HERMES_BIN" "$command_link_dir/hermes"
+        ln -sfn "$HERMES_BIN" "$command_link_dir/hermes" 2>/dev/null || {
+            log_warn "Could not link $command_link_display_dir/hermes; add it manually after fixing permissions."
+            return 0
+        }
         log_success "Symlinked hermes → $command_link_display_dir/hermes"
     fi
 
@@ -1474,19 +1510,29 @@ setup_path() {
         LOGIN_SHELL="$(basename "${SHELL:-/bin/bash}")"
         case "$LOGIN_SHELL" in
             zsh)
-                [ -f "$HOME/.zshrc" ] && SHELL_CONFIGS+=("$HOME/.zshrc")
-                [ -f "$HOME/.zprofile" ] && SHELL_CONFIGS+=("$HOME/.zprofile")
-                # If neither exists, create ~/.zshrc (common on fresh macOS installs)
-                if [ ${#SHELL_CONFIGS[@]} -eq 0 ]; then
-                    if touch "$HOME/.zshrc" 2>/dev/null; then
-                        SHELL_CONFIGS+=("$HOME/.zshrc")
-                    else
-                        log_warn "Could not create ~/.zshrc; add ~/.local/bin to PATH there if needed."
-                    fi
+                if [ -f "$HOME/.zshrc" ]; then
+                    SHELL_CONFIGS+=("$HOME/.zshrc")
+                elif [ -e "$HOME/.zshrc" ] || [ -L "$HOME/.zshrc" ]; then
+                    log_warn "Skipping $HOME/.zshrc: not a regular file"
+                elif touch "$HOME/.zshrc" 2>/dev/null; then
+                    # Interactive Zsh reads ~/.zshrc, not ~/.zprofile.
+                    SHELL_CONFIGS+=("$HOME/.zshrc")
+                else
+                    log_warn "Could not create ~/.zshrc; add ~/.local/bin to PATH there if needed."
                 fi
+                [ -f "$HOME/.zprofile" ] && SHELL_CONFIGS+=("$HOME/.zprofile")
                 ;;
             bash)
-                [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
+                if [ -f "$HOME/.bashrc" ]; then
+                    SHELL_CONFIGS+=("$HOME/.bashrc")
+                elif [ -e "$HOME/.bashrc" ] || [ -L "$HOME/.bashrc" ]; then
+                    log_warn "Skipping $HOME/.bashrc: not a regular file"
+                elif touch "$HOME/.bashrc" 2>/dev/null; then
+                    # Interactive Bash reads ~/.bashrc, not the login files below.
+                    SHELL_CONFIGS+=("$HOME/.bashrc")
+                else
+                    log_warn "Could not create ~/.bashrc; add ~/.local/bin to PATH there if needed."
+                fi
                 if [ -f "$HOME/.bash_profile" ]; then
                     SHELL_CONFIGS+=("$HOME/.bash_profile")
                 elif [ -f "$HOME/.bash_login" ]; then
@@ -1495,6 +1541,8 @@ setup_path() {
                     else
                         log_warn "Could not update ~/.bash_login; add ~/.local/bin to PATH there if needed."
                     fi
+                elif { [ -e "$HOME/.profile" ] || [ -L "$HOME/.profile" ]; } && [ ! -f "$HOME/.profile" ]; then
+                    log_warn "Skipping $HOME/.profile: not a regular file"
                 elif [ ! -f "$HOME/.profile" ]; then
                     # Use the lowest-precedence login file for a fresh Bash home.
                     bash_login_extra="$HOME/.profile"
@@ -1508,7 +1556,9 @@ setup_path() {
                 IS_FISH=true
                 FISH_CONFIG="$HOME/.config/fish/config.fish"
                 mkdir -p "$(dirname "$FISH_CONFIG")" 2>/dev/null || true
-                touch "$FISH_CONFIG" 2>/dev/null || true
+                if [ ! -e "$FISH_CONFIG" ] && [ ! -L "$FISH_CONFIG" ]; then
+                    touch "$FISH_CONFIG" 2>/dev/null || true
+                fi
                 ;;
             *)
                 [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
@@ -1547,6 +1597,10 @@ setup_path() {
         }
 
         for SHELL_CONFIG in "${SHELL_CONFIGS[@]}"; do
+            if { [ -e "$SHELL_CONFIG" ] || [ -L "$SHELL_CONFIG" ]; } && [ ! -f "$SHELL_CONFIG" ]; then
+                log_warn "Skipping $SHELL_CONFIG: not a regular file"
+                continue
+            fi
             if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])PATH=[^#;&|]*/\.local/bin/?($|\\$|[:;"'\''[:space:]&#|)$])'; then
                 if [ -e "$SHELL_CONFIG" ] && [ ! -w "$SHELL_CONFIG" ]; then
                     log_warn "Could not update $SHELL_CONFIG; add ~/.local/bin to PATH there if needed."
@@ -1563,11 +1617,14 @@ setup_path() {
                 log_success "Added ~/.local/bin to PATH in $SHELL_CONFIG"
             fi
             PATH_HANDLED=true
+            HERMES_PATH_CONFIGS+=("$SHELL_CONFIG")
         done
 
         # fish uses fish_add_path instead of export PATH=...
         if [ "$IS_FISH" = "true" ]; then
-            if ! grep -v '^[[:space:]]*#' "$FISH_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])fish_add_path[[:space:]]+[^#;&|]*/\.local/bin/?($|\\$|["'\''[:space:];&#|)$])'; then
+            if { [ -e "$FISH_CONFIG" ] || [ -L "$FISH_CONFIG" ]; } && [ ! -f "$FISH_CONFIG" ]; then
+                log_warn "Skipping $FISH_CONFIG: not a regular file"
+            elif ! grep -v '^[[:space:]]*#' "$FISH_CONFIG" 2>/dev/null | grep -qE '(^|[[:space:];&|(])fish_add_path[[:space:]]+[^#;&|]*/\.local/bin/?($|\\$|["'\''[:space:];&#|)$])'; then
                 if [ ! -w "$FISH_CONFIG" ] || [ ! -w "$(dirname "$FISH_CONFIG")" ]; then
                     log_warn "Could not update $FISH_CONFIG; add fish_add_path manually."
                 elif ! {
@@ -1579,9 +1636,11 @@ setup_path() {
                 else
                     log_success "Added ~/.local/bin to PATH in $FISH_CONFIG"
                     PATH_HANDLED=true
+                    HERMES_PATH_CONFIGS+=("$FISH_CONFIG")
                 fi
             else
                 PATH_HANDLED=true
+                HERMES_PATH_CONFIGS+=("$FISH_CONFIG")
             fi
         fi
 
@@ -1590,6 +1649,7 @@ setup_path() {
             log_info "Add manually: $PATH_LINE"
         fi
     else
+        HERMES_PATH_ON_PATH=true
         log_info "~/.local/bin already on PATH"
     fi
 
@@ -2290,19 +2350,23 @@ print_success() {
     if [ "$DISTRO" = "termux" ]; then
         echo -e "${YELLOW}⚡ 'hermes' was linked into $(get_command_link_display_dir), which is already on PATH in Termux.${NC}"
         echo ""
-    else
+    elif [ "${#HERMES_PATH_CONFIGS[@]}" -gt 0 ]; then
         echo -e "${YELLOW}⚡ Reload your shell to use 'hermes' command:${NC}"
         echo ""
-        LOGIN_SHELL="$(basename "${SHELL:-/bin/bash}")"
-        if [ "$LOGIN_SHELL" = "zsh" ]; then
-            echo "   source ~/.zshrc"
-        elif [ "$LOGIN_SHELL" = "bash" ]; then
-            echo "   source ~/.bashrc"
-        elif [ "$LOGIN_SHELL" = "fish" ]; then
-            echo "   source ~/.config/fish/config.fish"
-        else
-            echo "   source ~/.bashrc   # or ~/.zshrc"
-        fi
+        local reload_config reload_display
+        for reload_config in "${HERMES_PATH_CONFIGS[@]}"; do
+            case "$reload_config" in
+                "$HOME"/*) reload_display="~/${reload_config#"$HOME"/}" ;;
+                *) reload_display="$reload_config" ;;
+            esac
+            echo "   source $reload_display"
+        done
+        echo ""
+    elif [ "$HERMES_PATH_ON_PATH" = true ]; then
+        echo -e "${YELLOW}⚡ ~/.local/bin is already on PATH; 'hermes' is ready to use.${NC}"
+        echo ""
+    else
+        echo -e "${YELLOW}⚡ Add ~/.local/bin to PATH, then reload your shell to use 'hermes'.${NC}"
         echo ""
     fi
 

@@ -169,6 +169,69 @@ def sample_trace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize(
+    ("tool", "field", "resource"),
+    [
+        ("notes_get", "note_id", "Note"),
+        ("gmail_get_message", "message_id", "Message"),
+        ("inventory_get_item", "product_id", "Product"),
+    ],
+)
+def test_missing_record_does_not_earn_read_credit(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    field: str,
+    resource: str,
+    as_text: bool,
+) -> None:
+    module = grader_env.module
+    miss = {"error": f"{resource} 007 not found"}
+    raw = json.dumps(miss) if as_text else miss
+    lookup = SimpleNamespace(
+        tool_name=tool,
+        request_body={field: "007"},
+        response_status=200,
+        response_body=raw,
+    )
+    found = SimpleNamespace(**{**vars(lookup), "response_body": {field: "007"}})
+    start, messages, _, media, end, audit = module.load_trace(str(sample_trace))
+    monkeypatch.setattr(
+        module,
+        "load_trace",
+        lambda path: (start, messages, [lookup, found], media, end, audit),
+    )
+
+    module.grade_trace(str(sample_trace), "task.yaml")
+
+    attempts = grader_env.grade_calls[0]["dispatches"]
+    assert [call.response_status for call in attempts] == [404, 200]
+    assert lookup.response_status == 200 and lookup.response_body == raw
+    assert attempts[1] is found
+
+
+def test_unrelated_errors_keep_their_recorded_status(
+    grader_env: SimpleNamespace,
+) -> None:
+    miss = {"error": "Note 007 not found"}
+    for tool, key, body, status in [
+        ("notes_get", "008", miss, 200),
+        ("notes_get", "007", {**miss, "note_id": "007"}, 200),
+        ("notes_get", "007", {"error": "unavailable"}, 200),
+        ("notes_get", "007", miss, 503),
+        ("custom_lookup", "007", miss, 200),
+    ]:
+        call = SimpleNamespace(
+            tool_name=tool,
+            request_body={"note_id": key},
+            response_status=status,
+            response_body=body,
+        )
+        assert grader_env.module._grading_dispatch(call) is call
+
+
 @pytest.mark.parametrize("status", [404, 503, 200])
 def test_grader_sees_page_status_without_changing_the_trace(
     grader_env, sample_trace, monkeypatch, status
@@ -1066,6 +1129,11 @@ def test_real_zero_judge_score_keeps_call_log(
         ("", "Different", ""),
         ("user", "Report", ""),
         ("tool_use", "Report", ""),
+        ("before", "Report", "Report"),
+        ("after", "Report", "Report"),
+        ("both", "Report", "Report"),
+        ("after", "Different", ""),
+        ("mixed", "Report", ""),
     ],
 )
 def test_grade_visible_answer_before_blank_rows(
@@ -1080,15 +1148,21 @@ def test_grade_visible_answer_before_blank_rows(
     rows = [("assistant", "Report", "text")]
     if boundary == "user":
         rows.append(("user", "Revise", "text"))
-    elif boundary:
+    elif boundary == "tool_use":
         rows.append(("assistant", "", boundary))
+    elif boundary in ("before", "both", "mixed"):
+        rows.append(("user", "First", "tool_result"))
     rows.extend([("assistant", "", ""), ("assistant", "  ", "text")])
+    if boundary in ("after", "both"):
+        rows.append(("user", "Second", "tool_result"))
     events = [json.loads(line) for line in sample_trace.read_bytes().splitlines()]
     del events[1]
     events[-1].update(final_text=final_text, output_tokens=42)
     messages = []
     for role, text, kind in rows:
         content = [{"type": kind, "text": text}] if kind else []
+        if boundary == "mixed" and kind == "tool_result":
+            content.append({"type": "text", "text": "Revise"})
         msg = {"role": role, "content": content}
         events.insert(-1, {"type": "message", "message": msg})
         blocks = [SimpleNamespace(**block) for block in content]
@@ -1102,7 +1176,13 @@ def test_grade_visible_answer_before_blank_rows(
 
     def grade(history, *args, **kwargs):
         # The pinned grader reads the last assistant row, including blank rows.
-        assert history[-1].message.text.strip() == expected
+        last = next(
+            m.message for m in reversed(history) if m.message.role == "assistant"
+        )
+        assert last.text.strip() == expected
+        assert [m for m in history if m.message.role == "user"] == [
+            m for m in messages if m.message.role == "user"
+        ]
         grader_env.scores.efficiency_turns = sum(
             m.message.role == "assistant" for m in history
         )
@@ -1800,6 +1880,9 @@ def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
 
     def fake_run(cmd: list[str], **kwargs: Any) -> Any:
         captured_cmd.extend(cmd)
+        grade = json.loads(trace.read_text(encoding="utf-8"))
+        grade["grading_attempt_id"] = cmd[cmd.index("--grading-attempt-id") + 1]
+        trace.write_text(json.dumps(grade) + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(pipeline_env.module.subprocess, "run", fake_run)
@@ -2043,3 +2126,30 @@ def test_raw_verdict_checks_only_the_selected_score(grader_env, content, invalid
     choice = SimpleNamespace(message=SimpleNamespace(content=content))
     error = grader_env.module._prepare_judge_score(choice)
     assert error == ("non-finite score" if invalid else None)
+
+
+def test_regrading_the_same_trace_requires_a_fresh_publication(
+    sample_trace: Path,
+    grader_env: SimpleNamespace,
+    pipeline_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = pipeline_env.module
+    attempts = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        monkeypatch.setattr(sys, "argv", cmd[2:])
+        grader_env.module.main()
+        row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+        attempts.append(row["grading_attempt_id"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", run)
+    for _ in range(2):
+        assert pipeline.phase_grade(str(sample_trace), "task.yaml", None)["passed"]
+    assert attempts[0] != attempts[1]
+
+    # A standalone regrade must not inherit the last runner's identity.
+    grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    row = json.loads(sample_trace.read_text(encoding="utf-8").splitlines()[-1])
+    assert "grading_attempt_id" not in row

@@ -406,10 +406,23 @@ def test_resume_rejects_duplicate_json_fields(
     assert source.read_text(encoding="utf-8") == payload
 
 
+@pytest.mark.parametrize("count", [0, 2, True, 1.0, "1", None])
+def test_resume_rejects_inconsistent_completed_runs(tmp_path, count):
+    path = tmp_path / batch_resume.CHECKPOINT_FILENAME
+    payload = {
+        "schema_version": 1, "trials_per_task": 1, "completed_runs": count,
+        "entries": [_trial_entry("T001", 1)],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="completed_runs"):
+        batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+
+
 def test_load_resume_state_deduplicates_keeping_latest_entry(tmp_path: Path) -> None:
     ckpt_payload = {
         "schema_version": 1,
         "trials_per_task": 1,
+        "completed_runs": 2,
         "entries": [
             _trial_entry("T001", 1, score=0.0, passed=False, error="first failed"),
             _trial_entry("T001", 1, score=0.92, passed=True, error=None),
@@ -766,6 +779,40 @@ def test_completed_session_survives_next_trial_cleanup(
         )
 
 
+def test_incomplete_checkpoint_cannot_replace_a_published_grade(tmp_path, monkeypatch, capsys):
+    tasks = tmp_path / "tasks"
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    ids = ("T001", "T002")
+    for tid in ids:
+        _make_task_dir(tasks, tid, tid)
+    batch_resume.write_batch_checkpoint(
+        trace, [_trial_entry(tid, 1, score=0.9, passed=True) for tid in ids],
+        task_meta={tid: {} for tid in ids}, trials_per_task=1, chunk_size=1, n_chunks=2,
+    )
+    checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
+    data = json.loads(checkpoint.read_bytes())
+    data["entries"].pop()
+    checkpoint.write_text(json.dumps(data), encoding="utf-8")
+    saved = {p: p.read_bytes() for p in trace.glob("*.json")}
+    calls = []
+    _patch_batch_env(
+        monkeypatch, executed_calls=calls, setup_chunks=calls, gateway_calls=calls,
+        score_by_call={("T002", 1): {"task_score": 0.0, "passed": False}},
+    )
+    with pytest.raises(SystemExit) as exc:
+        batch_runner.run_batch(
+            _make_batch_args(tasks, resume_from=str(trace)),
+            lambda _: {"model": "m", "base_url": "u", "api_key": "k"},
+            lambda _: {"model_id": "m", "base_url": "u"},
+            lambda _: {}, run_task.discover_tasks,
+        )
+    assert exc.value.code == 1
+    assert "completed_runs" in capsys.readouterr().out
+    assert calls == []
+    assert {p: p.read_bytes() for p in trace.glob("*.json")} == saved
+
+
 def test_run_batch_resume_executes_only_remaining_tasks_and_merges_results(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -830,6 +877,8 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
     resume_dir = tmp_path / "trace_retry"
     resume_dir.mkdir()
     failed = _trial_entry("T001_alpha", 2, score=0.0, passed=False, error="judge timeout")
+    # Discarded trials do not contribute evidence to the new session map.
+    failed["trial"]["trace_file"] = []
     if missing_failed_time:
         del failed["trial"]["wall_time_s"]
     batch_resume.write_batch_checkpoint(
@@ -875,9 +924,14 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
     assert results[0]["error"] is None
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
     ("field", "value"),
     [
+        ("trace_file", ["bad.jsonl"]),
+        ("session_archive_file", 42),
+        ("trace_file", False),
+        ("session_archive_file", {}),
         ("wall_time_s", None),
         ("wall_time_s", ...),
         ("wall_time_s", -1),
@@ -893,7 +947,7 @@ def test_run_batch_retry_failed_reruns_only_errored_trial_in_multi_trial_batch(
     ],
 )
 def test_invalid_retained_trial_stops_before_pending_work(
-    tmp_path, monkeypatch, capsys, field, value
+    tmp_path, monkeypatch, capsys, field, value, legacy
 ):
     tasks = tmp_path / "tasks"
     for tid in ("T001", "T002"):
@@ -905,22 +959,30 @@ def test_invalid_retained_trial_stops_before_pending_work(
         del entry["trial"][field]
     else:
         entry["trial"][field] = value
-    checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
-    original = json.dumps({"schema_version": 1, "trials_per_task": 1, "entries": [entry]})
+    if legacy:
+        checkpoint = trace / "batch_results.json"
+        original = json.dumps([{"task_id": "T001", "trials": [entry["trial"]]}])
+    else:
+        checkpoint = trace / batch_resume.CHECKPOINT_FILENAME
+        original = json.dumps({"schema_version": 1, "trials_per_task": 1, "entries": [entry]})
     checkpoint.write_text(original, encoding="utf-8")
     calls = []
     _patch_batch_env(
         monkeypatch, executed_calls=calls, setup_chunks=calls,
-        gateway_calls=calls, score_by_call={},
+        gateway_calls=calls, score_by_call={("T002", 1): {"task_score": 1.0, "passed": True}},
     )
     with pytest.raises(SystemExit) as exc:
         batch_runner.run_batch(
             _make_batch_args(tasks, resume_from=str(trace)),
-            lambda _: {}, lambda _: {}, lambda _: {}, run_task.discover_tasks,
+            get_judge_config=lambda _: {"api_key": "k", "base_url": "u", "model": "m"},
+            get_model_config=lambda _: {"api_key": "k", "base_url": "u", "model_id": "m"},
+            get_user_agent_config=lambda _: {},
+            discover_tasks=run_task.discover_tasks,
         )
     assert exc.value.code == 1
     assert calls == []
     assert checkpoint.read_text(encoding="utf-8") == original
+    assert list(trace.glob("*.json")) == [checkpoint]
     output = capsys.readouterr().out
     assert "T001" in output and field in output
 
@@ -933,9 +995,11 @@ def test_run_batch_already_complete_resume_skips_gateway_and_containers(
 
     resume_dir = tmp_path / "trace_complete"
     resume_dir.mkdir()
+    done = _trial_entry("T001_done", 1, score=0.95, passed=True, trace_file="")
+    del done["trial"]["session_archive_file"]
     batch_resume.write_batch_checkpoint(
         resume_dir,
-        [_trial_entry("T001_done", 1, score=0.95, passed=True)],
+        [done],
         task_meta={"T001_done": {"task_name": "Name T001_done", "difficulty": "easy"}},
         trials_per_task=1,
         chunk_size=1,

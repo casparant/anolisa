@@ -247,6 +247,47 @@ def _expand_row_spans(body):
                         del pending[start]
 
 
+def _flatten_nested_tables(body: Any, soup: Any) -> None:
+    """Keep nested rows readable inside the single parent Markdown cell."""
+    for table in reversed(body.find_all("table")):
+        parent = table.parent
+        while parent is not None and parent.name not in ("td", "th"):
+            parent = parent.parent
+        if parent is None:
+            continue
+        rows = [
+            _child_tags(row, ("td", "th"))
+            for group in _table_row_groups(table)
+            for row in group
+        ]
+        caption = table.find("caption", recursive=False)
+        if caption is not None:
+            rows.insert(0, [caption])
+        inline = soup.new_tag("span")
+        for row in rows:
+            if not row:
+                continue
+            if inline.contents:
+                inline.append(soup.new_tag("br"))
+            for index, cell in enumerate(row):
+                if index:
+                    inline.append(" | ")
+                for child in list(cell.contents):
+                    inline.append(child.extract())
+        if inline.contents:
+            for side, insert in (
+                ("previous_sibling", table.insert_before),
+                ("next_sibling", table.insert_after),
+            ):
+                sibling = getattr(table, side)
+                while isinstance(sibling, str) and not sibling.strip():
+                    sibling.extract()
+                    sibling = getattr(table, side)
+                if sibling is not None and getattr(sibling, "name", None) != "br":
+                    insert(soup.new_tag("br"))
+        table.replace_with(inline)
+
+
 def _use_newlines_in_code_blocks(body):
     """Replace br inside pre with the newline it displays as."""
     for pre in body.find_all("pre"):
@@ -289,6 +330,62 @@ def _link_base(soup, page_url):
     except ValueError:
         return page_url
     return base if base.startswith(("http://", "https://")) else page_url
+
+
+def _mark_task_items(body: Any) -> None:
+    """Convert a leading checkbox when its list item has an inline label."""
+    def first_child(tag: Any) -> Any:
+        return next(
+            (child for child in tag.children if not isinstance(child, str) or child.strip()),
+            None,
+        )
+
+    def enclosing_item(control: Any) -> Any:
+        parent = control.parent
+        while parent is not None and parent.name != "li":
+            parent = parent.parent
+        return parent
+
+    for item in body.find_all("li"):
+        control = first_child(item)
+        while getattr(control, "name", None) in ("p", "label"):
+            control = first_child(control)
+        if (
+            getattr(control, "name", None) != "input"
+            or str(control.get("type", "")).lower() != "checkbox"
+            or sum(enclosing_item(node) is item for node in item.find_all("input")) != 1
+        ):
+            continue
+
+        # Keep the marker with its inline label. An empty control paragraph
+        # must not produce a marker on its own line before a later paragraph.
+        prefix = []
+        label = None
+        siblings = iter(control.parent.children)
+        for sibling in siblings:
+            if sibling is control:
+                break
+        for sibling in siblings:
+            if getattr(sibling, "name", None) == "br" or (
+                isinstance(sibling, str) and not sibling.strip()
+            ):
+                prefix.append(sibling)
+                continue
+            if isinstance(sibling, str) or getattr(sibling, "name", None) in (
+                "a", "b", "code", "em", "i", "img", "label", "span", "strong", "s", "del",
+            ):
+                label = sibling
+            break
+        if label is None:
+            continue
+        for sibling in prefix:
+            if isinstance(sibling, str):
+                sibling.replace_with("")
+            else:
+                sibling.decompose()
+        if isinstance(label, str):
+            label.replace_with(label.lstrip())
+        control.replace_with("[x] " if "checked" in control.attrs else "[ ] ")
 
 
 def extract_markdown(html, url, final_url=None):
@@ -360,7 +457,7 @@ def extract_markdown(html, url, final_url=None):
             if not target:
                 continue
             try:
-                resolved = urljoin(link_base, target).replace(" ", "%20")
+                resolved = urljoin(link_base, target).replace(" ", "%20").replace("\\", "%5C")
             except ValueError:
                 # Keep malformed source targets rather than aborting the page.
                 continue
@@ -386,7 +483,9 @@ def extract_markdown(html, url, final_url=None):
     _separate_bold_labels(markdown_body)
     _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
+    _flatten_nested_tables(markdown_body, soup)
     _use_newlines_in_code_blocks(markdown_body)
+    _mark_task_items(markdown_body)
 
     _join_adjacent_inline_code(markdown_body)
 
@@ -490,12 +589,19 @@ def _convert_guide(html: str) -> str:
     )
     has_labels = ("<a " in html or "<img" in html) and any(c in html for c in "[]\\`")
     has_scripts = "<sup" in html or "<sub" in html
+    # The fast path sees HTML entities, while escape() sees decoded text.
+    placeholder = r"(?!br(?:&gt;|>))/?[A-Za-z][A-Za-z0-9-]*"
+    has_placeholders = re.search(rf"&lt;{placeholder}&gt;", html)
     if (
         "<pre" not in html and "<code" not in html
         and not has_labels and not table_markup and not has_scripts
-        and not ordered_markup
+        and not ordered_markup and not has_placeholders
     ):
         return markdownify.markdownify(html, **options)
+
+    def escape_placeholders(prose: str) -> str:
+        # CommonMark reads a literal <instance-id> as a tag.
+        return re.sub(rf"<(?={placeholder}>)", "&lt;", prose)
 
     class GuideConverter(markdownify.MarkdownConverter):
 
@@ -539,9 +645,13 @@ def _convert_guide(html: str) -> str:
                 # Link-like text here is part of the label. Only code is verbatim.
                 return _transform_inline_prose(
                     text,
-                    lambda part: escape(_escape_label(part), parent_tags),
+                    lambda part: escape(
+                        _escape_label(escape_placeholders(part)), parent_tags
+                    ),
                     protect_targets=False,
                 )
+            if "<" in text:
+                text = _transform_inline_prose(text, escape_placeholders)
             return escape(text, parent_tags)
 
         def convert_br(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
@@ -587,8 +697,9 @@ def _convert_guide(html: str) -> str:
                 return super().convert_pre(el, text, *args, **kwargs)
             fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
             language = _fence_language(el)
-            body = text.strip("\n")
-            return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
+            # Only add the newline needed to put the closing fence on its own line.
+            body = text if text.endswith("\n") else text + "\n"
+            return f"\n\n{fence}{language}\n{body}{fence}\n\n"
 
         def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             # Image descriptions come from attributes, bypassing escape().
@@ -1243,6 +1354,12 @@ def main(argv=None):
             f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",
             file=sys.stderr,
         )
+        for result in summary.get('results') or []:
+            if isinstance(result, dict) and result.get('status') == 'failed':
+                print(
+                    f"  - {result.get('filename', '?')}: {result.get('error', '未知错误')}",
+                    file=sys.stderr,
+                )
         return 1
     if summary.get('summary_error'):
         return 1

@@ -136,7 +136,7 @@ swe-runner
 3. 加载数据集并应用过滤条件。
 4. 为每个实例准备工作区。
 5. 调用对应 agent adapter。
-6. 从工作区提取 git diff 作为 `model_patch`。
+6. 从工作区提取 Git 差异作为 `model_patch`。若工作区内有未跟踪且尚无提交的嵌套 Git 仓库，提取时会跳过该仓库，保留父项目的修改。
 7. 写入 per-instance result、`preds.json`、input manifest 和 run metadata。
 
 ### 数据集
@@ -473,8 +473,9 @@ SWE-bench 在评估目录中写入 `<模型名>.<运行 ID>.json`，其中模型
 或含有重复字段时，请换用新的运行 ID。没有 `run.json` 的旧运行仍按实例检查。
 
 使用本地 `.json`、`.jsonl` 或 `.parquet` 文件评测时，请为每个选中的实例 ID
-只保留一行数据。同一 ID 的两行数据会共用一份评测结果。若选中的 ID 重复，
-`evaluate` 会在发布预测前停止。未选中的 ID 重复不影响本次评测。
+保留且仅保留一行数据。同一 ID 的两行数据会共用一份评测结果。若选中的 ID 缺失或重复，
+`evaluate` 会在发布预测或记录数据集摘要前停止。如果这是一次新评测，修正输入后
+可以用同一个运行 ID 重试。未选中的 ID 重复不影响本次评测。
 
 使用本地 `.json`、`.jsonl` 或 `.parquet` 文件启动新评测时，工具会将文件的
 SHA-256 写入运行日志目录的 `local-dataset.sha256`。即使路径不变，修改文件后
@@ -564,6 +565,12 @@ agents 或 sessions 目录，补录会报告出错路径并停止，不会覆盖
 
 如果多个路径指向同一个 OpenClaw profile 目录，每次执行补录时只读取该目录一次。
 不同 profile 目录中的会话即使 ID 相同，也会分别计入统计。
+
+对于带有父子关系的 OpenClaw JSONL 会话，`analyze-traces` 从最后一条记录沿
+`parentId` 回溯。OpenClaw 替换工具结果后，只有这条路径上的轮次会进入轨迹和
+CSV 统计。没有父子关系的会话仍按文件顺序读取。对于带有父子关系的日志，读取器
+先索引记录 ID，再读取一遍文件。如果父子关系不明确或文件在分析期间发生变化，
+请用完整且不再写入的副本重试。
 
 从 OpenClaw JSONL 还原会话时，若 token 计数为负数，读取器会继续查找该计数的
 其他支持字段。没有可用值时按零计算。显式记录的零仍然优先。
@@ -686,6 +693,11 @@ swe-runner analyze-traces \
 `--redo` 后，若带归属标记的 profile 与旧目录归一化后同名，报告会跳过
 未标记的旧目录，除非 `run_metadata.json` 明确将其归给另一实例。
 其他旧 profile 仍按目录名统计。两个带标记的原始 ID 即使归一化后同名，也会分别统计。
+
+请用 `--output report.json` 等单独的路径保存报告。命令会拒绝覆盖本次运行的
+`run_metadata.json`，也会拒绝写入 profile 的 `.swe-runner-instance-id`，
+即使旧 profile 原本没有这个标记。请将报告保存在 profile 根目录之外或直接放在
+根目录下。在根目录新建非隐藏子目录会让下次统计多出一个空 profile。
 
 如果 SQLite 事件中用于识别计量消息或读取用量的字段重复，`token-report` 会停止并
 指出数据库路径和字段名。会话汇总也遵循这一规则。无关工具数据中的重复字段不影响计量。

@@ -61,10 +61,12 @@ from claw_eval.trace.reader import load_trace
 
 if __name__ == "__main__" and not __package__:
     from audit_actions import audit_for_action
+    from grader_paths import load_env_snapshot_file, validate_grader_file_path
     from session_order import INTERRUPTED_STOP_REASONS, decode_event
     from snapshot_images import has_reference_image, sandbox_reference_paths
 else:
     from ce_runner.audit_actions import audit_for_action
+    from ce_runner.grader_paths import load_env_snapshot_file, validate_grader_file_path
     from ce_runner.session_order import INTERRUPTED_STOP_REASONS, decode_event
     from ce_runner.snapshot_images import has_reference_image, sandbox_reference_paths
 
@@ -557,24 +559,55 @@ def _publish_graded_trace(
             temporary.unlink(missing_ok=True)
 
 
+# The pinned get endpoints report a missing record under HTTP 200. Graders
+# count successful reads and recovery by status alone, even on regrades.
+_LOOKUP_RESOURCES = {
+    "calendar_get_event": "Event",
+    "config_get_integration": "Integration",
+    "contacts_get": "Contact",
+    "crm_get_customer": "Customer",
+    "finance_get_transaction": "Transaction",
+    "gmail_get_message": "Message",
+    "helpdesk_get_ticket": "Ticket",
+    "inventory_get_item": "Product",
+    "inventory_get_product": "Product",
+    "kb_get_article": "Article",
+    "notes_get": "Note",
+    "rss_get_article": "Article",
+    "scheduler_get_job": "Job",
+}
+
+
 def _grading_dispatch(dispatch: Any) -> Any:
-    """Expose the page status to graders without rewriting the tool result."""
-    # The web mock can return HTTP 200 for a page that could not be read.
-    # Native traces carry its JSON object, converted sessions carry text.
-    if getattr(dispatch, "tool_name", None) != "web_fetch":
+    """Expose mock outcomes to graders without changing recorded HTTP data."""
+    tool = getattr(dispatch, "tool_name", None)
+    resource = _LOOKUP_RESOURCES.get(tool)
+    if resource is None and tool != "web_fetch":
         return dispatch
     body = dispatch.response_body
-    if not isinstance(body, str):
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, RecursionError):
+            return dispatch
+    if not isinstance(body, dict):
         return dispatch
-    try:
-        page = json.loads(body)
-    except (ValueError, RecursionError):
-        return dispatch
-    if not isinstance(page, dict) or type(page.get("status_code")) is not int:
-        return dispatch
-    graded = copy(dispatch)
-    graded.response_body = page
-    return graded
+
+    if resource is not None:
+        # An error field in an ordinary record is not evidence of a miss.
+        request = dispatch.request_body
+        if dispatch.response_status != 200 or not isinstance(request, dict):
+            return dispatch
+        key = request.get(f"{resource.lower()}_id")
+        if isinstance(key, str) and body == {"error": f"{resource} {key} not found"}:
+            graded = copy(dispatch)
+            graded.response_status = 404
+            return graded
+    elif body is not dispatch.response_body and type(body.get("status_code")) is int:
+        graded = copy(dispatch)
+        graded.response_body = body
+        return graded
+    return dispatch
 
 
 def _grading_messages(messages: list, events: list[dict]) -> list:
@@ -596,7 +629,7 @@ def _grading_messages(messages: list, events: list[dict]) -> list:
         messages = [m for i, m in enumerate(messages) if i not in interrupted]
 
     # The pinned reader drops final_text. Only shorten the grading input
-    # when the converter's answer matches the adjacent visible response.
+    # when the converter's answer matches the last visible response.
     for event in reversed(events):
         if isinstance(event, dict) and event.get("type") == "trace_end":
             answer = event.get("final_text")
@@ -606,34 +639,53 @@ def _grading_messages(messages: list, events: list[dict]) -> list:
     if not answer:
         return messages
 
+    blanks = set()
     for index in range(len(messages) - 1, -1, -1):
         msg = messages[index].message
+        # Tool results use the user role. Keep their evidence in order,
+        # but only a real prompt or a new call starts another turn.
+        if (
+            msg.role == "user"
+            and msg.content
+            and all(b.type == "tool_result" for b in msg.content)
+        ):
+            continue
         if msg.role != "assistant" or any(b.type != "text" for b in msg.content):
             break
         text = msg.text.strip()
         if text:
-            if index + 1 < len(messages) and text == answer:
-                return messages[: index + 1]
+            if blanks and text == answer:
+                return [m for i, m in enumerate(messages) if i not in blanks]
             break
+        blanks.add(index)
     return messages
 
 
 def grade_trace(
-    trace_path: str,
-    task_yaml_path: str,
+    trace_path: str | Path,
+    task_yaml_path: str | Path,
     judge_config: dict | None = None,
     env_snapshot_data: dict | None = None,
     *,
+    grading_attempt_id: str | None = None,
     require_trace_end: bool = False,
-    task_snapshot: str | None = None,
+    task_snapshot: str | Path | None = None,
 ) -> dict:
     """Grade an offline archive. Require a terminal event for live inputs."""
-    trace_path = Path(trace_path)
-    task_yaml_path = Path(task_yaml_path)
+    trace_path = Path(validate_grader_file_path(trace_path, label="--trace", must_exist=False))
+    task_yaml_path = Path(validate_grader_file_path(task_yaml_path, label="--task-yaml", must_exist=False))
+    resolved_snapshot = (
+        validate_grader_file_path(task_snapshot, label="--task-snapshot", must_exist=False)
+        if task_snapshot is not None else None
+    )
+    if env_snapshot_data is not None and not isinstance(env_snapshot_data, dict):
+        raise ValueError("env_snapshot_data must be a JSON object (dict) or None")
 
     # Load task
-    task = TaskDefinition.from_yaml(task_snapshot or task_yaml_path)
-    if task_snapshot is not None:
+    task = TaskDefinition.from_yaml(
+        str(resolved_snapshot) if resolved_snapshot is not None else task_yaml_path
+    )
+    if resolved_snapshot is not None:
         # Keep task-relative lookups anchored to the selected directory.
         task.task_file = str(task_yaml_path.resolve())
     tasks_dir = task_yaml_path.parent.parent  # tasks/ directory
@@ -823,6 +875,9 @@ def grade_trace(
         "timestamp": now_iso(),
     }
 
+    if grading_attempt_id is not None:
+        grading_result["grading_attempt_id"] = grading_attempt_id
+
     # Update trace_end with real scores (was placeholder 0.0 from converter)
     # then rewrite trace file: original events (with patched trace_end) + grading_result
     real_scores = {
@@ -874,6 +929,7 @@ def main():
         action="store_true",
         help="Grade a closed legacy archive without trace_end. Never use on a live trace.",
     )
+    parser.add_argument("--grading-attempt-id", help=argparse.SUPPRESS)
     parser.add_argument("--trace", required=True, help="Path to trace JSONL")
     parser.add_argument("--task-yaml", required=True, help="Path to task.yaml")
     parser.add_argument("--task-snapshot", help=argparse.SUPPRESS)
@@ -894,10 +950,23 @@ def main():
         "api_key": args.judge_api_key or os.environ.get("JUDGE_API_KEY", ""),
     })
 
-    env_snapshot = None
-    if args.env_snapshot:
-        with open(args.env_snapshot, encoding="utf-8-sig") as f:
-            env_snapshot = json.load(f)
+    try:
+        trace_path = validate_grader_file_path(args.trace, label="--trace")
+        task_yaml_path = validate_grader_file_path(args.task_yaml, label="--task-yaml", must_exist=False)
+        task_snapshot_path = (
+            validate_grader_file_path(args.task_snapshot, label="--task-snapshot", must_exist=False)
+            if args.task_snapshot is not None else None
+        )
+        env_snapshot_path = (
+            validate_grader_file_path(args.env_snapshot, label="--env-snapshot")
+            if args.env_snapshot is not None else None
+        )
+        env_snapshot = (
+            load_env_snapshot_file(env_snapshot_path, label="--env-snapshot")
+            if env_snapshot_path is not None else None
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # A same-size edit in the same second can leave a timestamp-based
     # .pyc valid. Even -B allows cache reads. Isolate the grader process
@@ -907,12 +976,13 @@ def main():
         sys.pycache_prefix = cache
         try:
             result = grade_trace(
-                args.trace,
-                args.task_yaml,
+                trace_path,
+                task_yaml_path,
                 judge_config,
                 env_snapshot_data=env_snapshot,
+                grading_attempt_id=args.grading_attempt_id,
                 require_trace_end=not args.allow_missing_trace_end,
-                task_snapshot=args.task_snapshot,
+                task_snapshot=str(task_snapshot_path) if task_snapshot_path is not None else None,
             )
         except (_TraceChanged, _IncompleteTrace) as exc:
             # Distinguish a rejected publication from a post-write failure.

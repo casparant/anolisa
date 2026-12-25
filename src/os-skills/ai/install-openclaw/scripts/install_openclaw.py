@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import socket
@@ -702,10 +703,12 @@ def harden_output_streams():
 
 
 def validate_provider_api(value, flag="--provider-api"):
-    """Reject empty, whitespace-only, or control-character provider API values.
+    """Reject empty, whitespace-only, or whitespace/control-character provider API values.
 
     A typo such as "anthropic" silently disabled the model pre-flight check
-    while the empty value was written to models.providers.<id>.api.
+    while the empty value was written to models.providers.<id>.api. An
+    embedded space such as "anthropic messages" was written verbatim and
+    skipped the same pre-flight check.
     """
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
@@ -715,10 +718,10 @@ def validate_provider_api(value, flag="--provider-api"):
             f"Invalid value for {flag}: provider API must not be empty or whitespace-only. "
             f"Pass 'anthropic-messages' (default) or 'openai-completions'."
         )
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+    if _has_forbidden_id_chars(normalized):
         raise SystemExit(
             f"Invalid value for {flag}: provider API {normalized!r} must not contain "
-            "control characters."
+            "whitespace or control characters."
         )
     return normalized
 
@@ -777,11 +780,12 @@ def build_model(model_id, args):
 
 
 def validate_dingtalk_policy(value, flag):
-    """Reject empty, whitespace-only, or control-character DingTalk values.
+    """Reject empty, whitespace-only, or whitespace/control-character DingTalk values.
 
     These land verbatim in channels.dingtalk; an empty policy or a control
     character in the message type is not something OpenClaw can interpret,
-    and an empty dm/group policy silently disables the channel's routing.
+    and an empty dm/group policy silently disables the channel's routing. An
+    embedded space such as "open allowlist" is not a policy OpenClaw knows.
     """
     if not isinstance(value, str):
         raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
@@ -791,23 +795,26 @@ def validate_dingtalk_policy(value, flag):
             f"Invalid value for {flag}: must not be empty or whitespace-only. "
             "Pass a plain value such as 'open' (dm/group policy) or 'markdown' (message type)."
         )
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
+    if _has_forbidden_id_chars(normalized):
         raise SystemExit(
-            f"Invalid value for {flag}: {normalized!r} must not contain control characters."
+            f"Invalid value for {flag}: {normalized!r} must not contain whitespace or "
+            "control characters."
         )
     return normalized
 
 
 def clean_dingtalk_credential(value, flag):
-    """Trim a DingTalk credential; reject whitespace-only or control-character input.
+    """Trim a DingTalk credential; reject whitespace-only or whitespace/control input.
 
     The value is never echoed, since it may be the client secret.
     """
     normalized = value.strip()
     if not normalized:
         raise SystemExit(f"Invalid value for {flag}: must not be empty or whitespace-only.")
-    if any(ord(character) < 0x20 or ord(character) == 0x7F for character in normalized):
-        raise SystemExit(f"Invalid value for {flag}: must not contain control characters.")
+    if _has_forbidden_id_chars(normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: must not contain whitespace or control characters."
+        )
     return normalized
 
 
@@ -1932,6 +1939,136 @@ def process_command(pid):
     return (result.stdout or "").strip()
 
 
+_OPENCLAW_EXEC_NAMES = frozenset({"openclaw", "openclaw-gateway"})
+_OPENCLAW_SCRIPT_NAMES = frozenset(
+    {
+        "openclaw",
+        "openclaw.mjs",
+        "openclaw.js",
+        "openclaw.cjs",
+        "openclaw-gateway",
+        "openclaw-gateway.mjs",
+        "openclaw-gateway.js",
+        "openclaw-gateway.cjs",
+    }
+)
+_NODE_RUNTIME_NAMES = frozenset({"node", "nodejs"})
+_NODE_VALUE_FLAGS = frozenset(
+    {
+        "-C",
+        "--conditions",
+        "--diagnostic-dir",
+        "--disable-proto",
+        "--dns-result-order",
+        "--env-file",
+        "--env-file-if-exists",
+        "--experimental-loader",
+        "--heapsnapshot-near-heap-limit",
+        "--heapsnapshot-signal",
+        "--icu-data-dir",
+        "--import",
+        "--input-type",
+        "--inspect-publish-uid",
+        "--loader",
+        "--max-http-header-size",
+        "--openssl-config",
+        "-r",
+        "--require",
+        "--redirect-warnings",
+        "--report-dir",
+        "--report-directory",
+        "--report-filename",
+        "--report-signal",
+        "--title",
+        "--tls-cipher-list",
+        "--unhandled-rejections",
+        "--use-largepages",
+    }
+)
+_NODE_INLINE_CODE_FLAGS = frozenset({"-e", "--eval", "-p", "--print", "-c", "--check"})
+
+
+def _is_openclaw_node_script(script):
+    normalized = posixpath.normpath(script.replace("\\", "/"))
+    parts = [part.lower() for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    if parts[-1] in _OPENCLAW_SCRIPT_NAMES:
+        return True
+    for pos, part in enumerate(parts[:-1]):
+        if part == "node_modules" and pos + 1 < len(parts) - 1:
+            if parts[pos + 1] in ("openclaw", "@openclaw"):
+                return True
+    return False
+
+
+def is_openclaw_listener_command(command):
+    """Return True only when a ps command line launches OpenClaw itself."""
+    if not command or not command.strip():
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    if not tokens:
+        return False
+
+    idx = 0
+    if posixpath.basename(tokens[idx].replace("\\", "/")).lower() == "env":
+        idx += 1
+        split_used = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-S", "--split-string") and not split_used:
+                split_used = True
+                idx += 1
+                if idx < len(tokens):
+                    try:
+                        extra = shlex.split(tokens[idx])
+                    except ValueError:
+                        extra = tokens[idx].split()
+                    tokens = tokens[:idx] + extra + tokens[idx + 1 :]
+                continue
+            if tok in ("-u", "--unset", "-C", "--chdir", "-P"):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            if "=" in tok and not tok.startswith((".", "/")):
+                idx += 1
+                continue
+            break
+    if idx >= len(tokens):
+        return False
+
+    exe_name = posixpath.basename(tokens[idx].replace("\\", "/")).lower()
+    if exe_name in _OPENCLAW_EXEC_NAMES:
+        return True
+    if exe_name in _NODE_RUNTIME_NAMES:
+        j = idx + 1
+        while j < len(tokens):
+            tok = tokens[j]
+            if tok == "--":
+                j += 1
+                break
+            if tok in _NODE_INLINE_CODE_FLAGS or tok.startswith(("--eval=", "--print=")):
+                return False
+            if tok in _NODE_VALUE_FLAGS:
+                j += 2
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            break
+        if j < len(tokens):
+            return _is_openclaw_node_script(tokens[j])
+    return False
+
+
 def clear_openclaw_gateway_port(args):
     if args.dry_run:
         return
@@ -1954,7 +2091,7 @@ def clear_openclaw_gateway_port(args):
                     f"Cannot inspect or stop listener pid {pid} on port {args.gateway_port}: {exc}. "
                     "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
                 ) from exc
-        if "openclaw" not in command.lower():
+        if not is_openclaw_listener_command(command):
             non_openclaw.append((pid, command or "unknown"))
         else:
             openclaw_listeners.append((pid, command))

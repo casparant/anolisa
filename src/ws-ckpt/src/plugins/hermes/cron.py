@@ -19,6 +19,11 @@ from typing import Callable, List, Literal, Optional
 
 logger = logging.getLogger(__name__)
 
+STALE_CRON_WARNING = (
+    "Previously installed cron jobs may still be active. "
+    "Check `crontab -l` before removing any jobs."
+)
+
 
 @dataclass(frozen=True)
 class CronLockError:
@@ -97,7 +102,9 @@ _LOCK_PATH = _default_lock_path()
 _LOCK_MAX_WAIT_S = 5.0
 _LOCK_POLL_INTERVAL_S = 0.05
 
-_CRON_RE = re.compile(r"^\S+(?:[ \t]+\S+){4}$")
+# Fields exclude # and = so a validated schedule is always recognizable
+# as a plugin-owned crontab line by _CRON_JOB below.
+_CRON_RE = re.compile(r"^[^\s#=]+(?:[ \t]+[^\s#=]+){4}$")
 _CRON_UNSAFE_SCHEDULE_CHARS = ("\n", "\r", "%")
 # Cron pairs backslashes before %, so a literal backslash before % cannot be
 # escaped reliably; such workspaces are rejected instead.
@@ -273,6 +280,12 @@ def validate_cron_expr(expr: str) -> bool:
     """Return True if expr looks like a valid single-line 5-field cron expression."""
     if any(ch in expr for ch in _CRON_UNSAFE_SCHEDULE_CHARS):
         return False
+    # Validator policy, separate from ownership matching: reject ASCII
+    # controls other than the tab field separator. The ownership matcher
+    # would still match some of these fields (e.g. DEL), so this explicit
+    # check is what keeps such schedules out.
+    if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in expr):
+        return False
     return bool(_CRON_RE.match(_trim_cron_padding(expr)))
 
 
@@ -413,10 +426,7 @@ class CrontabManager:
             if (
                 "\n" in target
                 or "\r" in target
-                or any(
-                    any(ch in s for ch in _CRON_UNSAFE_SCHEDULE_CHARS)
-                    for s in schedules
-                )
+                or any(not validate_cron_expr(s) for s in schedules)
             ):
                 return False
             # A backslash before % cannot reach the job intact, so refuse to
@@ -474,11 +484,12 @@ class CrontabManager:
                 if lock_err is not None:
                     warnings.append(
                         f"WARNING: Failed to remove cron entries for old workspace {old_workspace}: "
-                        f"{lock_err.message}"
+                        f"{lock_err.message} {STALE_CRON_WARNING}"
                     )
                 else:
                     warnings.append(
                         f"WARNING: Failed to remove cron entries for old workspace {old_workspace}. "
+                        f"{STALE_CRON_WARNING} "
                         f"Run `crontab -e` to manually remove lines containing -w '{old_workspace}'."
                     )
         if schedules:
